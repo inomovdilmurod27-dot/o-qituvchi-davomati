@@ -28533,7 +28533,7 @@ function allowedGroups(){
  return list.filter(g=>{const a=assignment(g.name);return a&&(ids.includes(String(a.teacherId))||ids.includes(String(a.additionalTeacherId)));});
 }
 function persist(){if(!editable())throw Error('Tahrirlash huquqi yo‘q.');if(typeof save==='function'){const queued=save();if(queued===false&&typeof cloudReady!=='undefined'&&!cloudReady&&typeof showAlert==='function')showAlert('Firebase sinxronlash tayyor emas. O‘zgarish faqat lokal xotirada qolishi mumkin.','warn',true);}else localStorage.setItem('dispatchDB',JSON.stringify(db));}
-function message(text,error=false){$('cmMessage').textContent=text;$('cmMessage').className='cm-message'+(error?' error':'');}
+function message(text,error=false){$('cmMessage').textContent=text;$('cmMessage').title=text;$('cmMessage').className='cm-message'+(error?' error':'');}
 function option(value,label,selected){return '<option value="'+esc(value)+'"'+(String(value)===String(selected)?' selected':'')+'>'+esc(label)+'</option>';}
 function mount(){if($('curatorModal'))return;
  document.body.insertAdjacentHTML('beforeend',`<section id="curatorModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="cmTitle">
@@ -29774,3 +29774,152 @@ window.masterScheduleSubjects=function(){return [...new Set(linkedSyncArray(db.t
 
 <style id="cloud-reliability-status-style">#cloudReliabilityStatus{position:fixed;bottom:6px;left:12px;z-index:8000;max-width:min(500px,95vw);font:600 12px/1.4 Arial,sans-serif;padding:6px 10px;border:1px solid #d6b972;background:#fff8e6;color:#805415;border-radius:6px;box-shadow:0 2px 6px #0001}#cloudReliabilityStatus[data-kind=error]{background:#fff1f0;border-color:#f0a8a2;color:#a3261b}#cloudReliabilityStatus[hidden]{display:none!important}</style>
 <script id="cloud-reliability-status-script">(function(){const el=document.createElement('button');el.id='cloudReliabilityStatus';el.type='button';el.hidden=true;el.setAttribute('aria-live','polite');el.onclick=()=>{if(!cloudReady){initCloudSync();return;}if(!cloudUnsubscribe&&!cloudDirty){cloudInitStarted=false;initCloudSync();return;}if(cloudDirty){cloudRetryCount=0;clearTimeout(cloudSaveTimer);flushCloudSave();}else{cloudRemotePending=Math.max(cloudRemotePending,cloudRevision+1);cloudDrainRemote();}};document.body.append(el);window.addEventListener('online',()=>{if(!cloudReady)initCloudSync();else if(cloudDirty){cloudRetryCount=0;clearTimeout(cloudSaveTimer);flushCloudSave();}else{cloudRemotePending=Math.max(cloudRemotePending,cloudRevision+1);cloudDrainRemote();}});window.addEventListener('beforeunload',e=>{if(cloudDirty||cloudSaveInFlight){e.preventDefault();e.returnValue='';}});if(cloudStatusValue)cloudStatus(cloudStatusValue,cloudStatusKind);else if(!cloudReady)cloudStatus('Firebase ulanishi tekshirilmoqda…');})();</script>
+
+<script id="platform-browser-navigation">
+(function(){
+ 'use strict';
+ if(window.__platformBrowserNavigation)return;
+ window.__platformBrowserNavigation=true;
+ const marker='__platformInternalNavigation', session=Date.now().toString(36)+Math.random().toString(36).slice(2);
+ const q=id=>document.getElementById(id);
+ const overlaySelector='.modal.open,.side-panel.open,.monitor-mode,dialog[open],#itEditor:not([hidden]),#itReport:not([hidden]),#dcKiosk.open,#dcAuth.open,#cmDetail:not([hidden])';
+ const titleIds={advancedModal:'advancedTitle',genericModal:'genericTitle',smartModal:'smartTitle',periodSelectModal:'periodSelectTitle',cmDetail:'cmDetailTitle',itAttemptReview:'itAttemptName'};
+ const safeButtons=new Set(['adminBtn','dataCollectionSideBtn','simpleInfoBtn','curatorSidebarBtn','teacherSelfScheduleBtn','itSidebarButton','itAnalyzerSidebarButton','calendarBtn','groupCalendarBtn','freeRoomBtn','freeTeacherBtn','smartRoomBtn','smartTimeBtn','statsBtn','monitorBtn','qualityBtn','groupGapBtn','exceptionBtn','structureBtn','roomViewBtn','groupViewBtn','startupSettingsBtn','proSearchBtn','dcPreview','dcPreviewBtn']);
+ const routes=new Map(), entries=new Map();
+ let next=0,current=null,active=false,replaying=false,pending=null,queued=false,scope=null;
+ const root=()=>({views:[],key:'home'});
+ function locked(){return document.body.classList.contains('login-required')||document.documentElement.classList.contains('dc-survey-entry')||!!(q('itStudent')&&!q('itStudent').hidden);}
+ function identity(){try{const u=db.currentUser;return JSON.stringify([u?.id,u?.role,u?.department,u?.name]);}catch(e){return '';}}
+ function visible(el){return el&&el.isConnected&&!el.hidden&&getComputedStyle(el).display!=='none'&&getComputedStyle(el).visibility!=='hidden';}
+ function descriptor(el){
+  const id=el.id||'monitorMode';let sub='';
+  if(id==='adminPanel')sub=el.querySelector('.tabs button.active[data-tab]')?.dataset.tab||'';
+  else if(id==='teacherModal')sub=q('profile')?.querySelector('h2')?.textContent.trim()||'';
+  else if(titleIds[id])sub=q(titleIds[id])?.textContent.trim()||'';
+  else if(['proModal','ultraModal'].includes(id))sub=el.querySelector('h2')?.textContent.trim()||'';
+  return {id,sub};
+ }
+ const keyOf=v=>JSON.stringify([v.id,v.sub]);
+ function snapshot(){
+  const views=[...document.querySelectorAll(overlaySelector)].filter(el=>el.id!=='loginModal'&&visible(el)).map(descriptor);
+  // Curator detail is a child of its parent, while reports may be above the editor.
+  return {views,key:views.length?JSON.stringify(views):'home'};
+ }
+ function write(method,state){try{history[method]({...((history.state&&typeof history.state==='object')?history.state:{}),[marker]:{session,index:state.index}},'',location.href);return true;}catch(e){return false;}}
+ function establish(s){entries.clear();routes.clear();scope=identity();active=true;current={...s,index:++next};entries.set(current.index,current);write('replaceState',current);}
+ function actionFor(target){
+  const el=target?.closest?.('button,a,[onclick],.shortcut-card');if(!el)return null;
+  if(safeButtons.has(el.id)||el.matches('.hemis-side-link,.pro-suite-btn,.ultra-btn'))return el.id?{type:'id',id:el.id}:null;
+  if(el.matches('.shortcut-card'))return {type:'shortcut',index:[...document.querySelectorAll('.shortcut-card')].indexOf(el)};
+  if(el.hasAttribute('data-students'))return {type:'students',value:el.getAttribute('data-students')};
+  const teacher=el.matches('.teacher-card')&&el.getAttribute('onclick')?.match(/^openTeacher\((\d+)\)$/);
+  if(teacher)return {type:'teacher',id:Number(teacher[1])};
+  if(el.matches('.tabs button[data-tab]'))return {type:'tab',id:el.dataset.tab};
+  return null;
+ }
+ function track(){
+  queued=false;if(replaying)return;
+  if(locked()) {if(active){active=false;routes.clear();entries.clear();current=null;}pending=null;return;}
+  const s=snapshot();
+  if(!active||scope!==identity()){establish(s);pending=null;return;}
+  if(s.key===current.key)return;
+  for(const v of s.views){if(!current.views.some(old=>keyOf(old)===keyOf(v))&&pending)routes.set(keyOf(v),pending);}
+  const n={...s,index:++next};if(write('pushState',n)){entries.set(n.index,n);current=n;}pending=null;
+ }
+ function schedule(){if(queued||replaying)return;queued=true;queueMicrotask(()=>queueMicrotask(track));}
+ function replay(action){
+  if(!action)return false;
+  if(action.type==='teacher'){if(typeof openTeacher==='function'&&typeof scopedTeachers==='function'&&scopedTeachers().some(t=>String(t.id)===String(action.id))){openTeacher(action.id);return true;}return false;}
+  if(action.type==='tab'){const b=[...document.querySelectorAll('#adminPanel .tabs button[data-tab]')].find(e=>e.dataset.tab===action.id);if(visible(b)){b.click();return true;}return false;}
+  let el=action.type==='id'?q(action.id):action.type==='shortcut'?document.querySelectorAll('.shortcut-card')[action.index]:action.type==='students'?[...document.querySelectorAll('[data-students]')].find(e=>e.getAttribute('data-students')===action.value):null;
+  if(!visible(el)||el.disabled)return false;el.click();return true;
+ }
+ function dismiss(v){
+  const el=q(v.id)|| (v.id==='monitorMode'?document.querySelector('.monitor-mode'):null);if(!el)return;
+  if(v.id==='cmDetail'){q('cmDetailClose')?.click();return;}
+  if(v.id==='itReport'){q('itReportClose')?.click();return;}
+  if(v.id==='itEditor'){q('itEditorClose')?.click();return;}
+  if(v.id==='dcKiosk'){q('dcKExit')?.click();return;}
+  if(v.id==='dcAuth'){el.classList.remove('open');return;}
+  if(el instanceof HTMLDialogElement){el.close();return;}
+  if(el.matches('.monitor-mode')){el.remove();return;}
+  if(el.matches('.modal,.side-panel')){
+   const close=el.querySelector('.modal-top .close,.modal-top .win-close,.cm-head .cm-close,.it-head .win-close,button.win-close,button.close');
+   if(close)close.click();
+   if(el.classList.contains('open'))el.classList.remove('open');
+  }
+ }
+ function restoreView(v){
+  if(snapshot().views.some(x=>keyOf(x)===keyOf(v)))return;
+  const existing=q(v.id);
+  if(v.id==='adminPanel'){
+   if(!existing?.classList.contains('open'))replay({type:'id',id:'adminBtn'});
+   if(v.sub)replay({type:'tab',id:v.sub});return;
+  }
+  if(v.id==='cmDetail'){replay(routes.get(keyOf(v)));return;}
+  if(replay(routes.get(keyOf(v))))return;
+  // Reopen only ordinary retained UI, never authentication, an exam or a report.
+  if(existing&&existing.matches('.modal,.side-panel')&&!['loginModal','dcAuth','curatorModal','dataCollectionModal'].includes(v.id)&&keyOf(descriptor(existing))===keyOf(v))existing.classList.add('open');
+ }
+ const settle=()=>new Promise(resolve=>setTimeout(resolve,0));
+ window.addEventListener('popstate',async event=>{
+  if(replaying)return;
+  const ref=event.state?.[marker];
+  if(locked()||!active||scope!==identity())return;
+  const target=ref?.session===session?entries.get(ref.index):null;
+  replaying=true;pending=null;
+  try{
+   const wanted=target||root();
+   for(const v of snapshot().views.reverse()){
+    if(!wanted.views.some(x=>keyOf(x)===keyOf(v)||x.id===v.id))dismiss(v);
+   }
+   await settle();
+   if(locked())return;
+   for(const v of wanted.views){restoreView(v);await settle();if(locked())return;}
+   const actual=snapshot();current={...actual,index:target?.index??++next};entries.set(current.index,current);
+   if(!target||actual.key!==target.key)write('replaceState',current);
+  }finally{replaying=false;if(locked()){active=false;current=null;entries.clear();routes.clear();}else schedule();}
+ });
+ document.addEventListener('click',e=>{if(replaying||!e.isTrusted)return;pending=actionFor(e.target);schedule();},true);
+ // All modules use the existing open/hidden state; redraws that do not change a view do not add history.
+ const observer=new MutationObserver(schedule);
+ observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['class','hidden','open','style']});
+ track();
+})();
+</script>
+
+<style id="curator-sidebar-fixed-slots">
+/* Stable six-row layout: all controls fit within the available sidebar height. */
+html body #curatorModal .cm-control-sidebar{
+ display:grid!important;grid-template-columns:minmax(0,1fr)!important;
+ grid-template-rows:minmax(0,36fr) minmax(0,196fr) minmax(0,110fr) minmax(0,106fr) minmax(0,54fr) minmax(0,74fr)!important;
+ align-items:stretch!important;align-content:stretch!important;gap:6px!important;padding:9px!important;
+ height:100%!important;min-height:0!important;overflow:hidden!important;scrollbar-gutter:auto!important;
+}
+html body #curatorModal .cm-control-sidebar>*{min-width:0!important;min-height:0!important;margin:0!important}
+html body #curatorModal .cm-control-sidebar>#cmSearch{grid-row:1!important}
+html body #curatorModal .cm-control-sidebar>#cmSummary{grid-row:2!important;grid-template-rows:repeat(4,minmax(0,1fr))!important;gap:5px!important;height:100%!important}
+html body #curatorModal .cm-control-sidebar #cmSummary>.cm-stat{height:100%!important;min-height:0!important;max-height:none!important;padding:0 9px!important;font:14px/1.2 Arial,sans-serif!important;overflow:hidden!important}
+html body #curatorModal .cm-control-sidebar #cmSummary>.cm-stat strong{font:700 23px/1 Arial,sans-serif!important}
+html body #curatorModal .cm-control-sidebar>.cm-filters{grid-row:3!important;grid-template-rows:minmax(0,36fr) minmax(0,74fr)!important;gap:5px!important;height:100%!important;min-height:0!important}
+html body #curatorModal .cm-control-sidebar :is(#cmSearch,#cmYearFilter,#cmGroupColumnName){height:100%!important;min-height:0!important;max-height:none!important;margin:0!important;padding:0 8px!important;font:13px/1.2 Arial,sans-serif!important}
+html body #curatorModal .cm-control-sidebar #cmLinkedNotice:not([hidden]){display:block!important;box-sizing:border-box!important;height:100%!important;min-height:0!important;max-height:none!important;margin:0!important;padding:3px 7px!important;white-space:normal!important;overflow-wrap:anywhere!important;overflow:hidden!important;font:700 12px/1.2 Arial,sans-serif!important;text-align:left!important}
+html body #curatorModal .cm-control-sidebar>#cmGroupColumnForm:not([hidden]){grid-row:4!important;display:grid!important;grid-template-columns:minmax(0,1fr)!important;grid-template-rows:minmax(0,18fr) minmax(0,35fr) minmax(0,33fr)!important;gap:4px!important;padding:6px!important;height:100%!important;min-height:0!important;overflow:hidden!important}
+html body #curatorModal .cm-control-sidebar #cmGroupColumnForm>label{align-self:center!important;font:700 13px/1.15 Arial,sans-serif!important;margin:0!important}
+html body #curatorModal .cm-control-sidebar #cmGroupColumnForm>.cm-btn{height:100%!important;min-height:0!important;max-height:none!important;padding:0 5px!important;font:700 13px/1.2 Arial,sans-serif!important}
+html body #curatorModal .cm-control-sidebar>#cmMessage{grid-row:5!important;display:block!important;height:100%!important;min-height:0!important;max-height:none!important;overflow:hidden!important;margin:0!important;padding:3px 6px!important;font:12px/1.2 Arial,sans-serif!important;overflow-wrap:anywhere!important}
+html body #curatorModal .cm-control-sidebar>#cmMessage:empty{background:transparent!important}
+html body #curatorModal .cm-control-sidebar>.cm-actions{grid-row:6!important;display:grid!important;grid-template-columns:minmax(0,1fr)!important;grid-template-rows:repeat(2,minmax(0,1fr))!important;gap:5px!important;padding:0!important;border:0!important;height:100%!important;min-height:0!important;margin:0!important}
+html body #curatorModal .cm-control-sidebar>.cm-actions>#cmImport{grid-row:1!important}
+html body #curatorModal .cm-control-sidebar>.cm-actions>#cmExport{grid-row:2!important}
+html body #curatorModal .cm-control-sidebar>.cm-actions>.cm-btn{height:100%!important;min-height:0!important;max-height:none!important;padding:0 5px!important;font:700 13px/1.2 Arial,sans-serif!important}
+@media(max-height:720px){
+ html body #curatorModal .cm-control-sidebar{gap:4px!important;padding:6px!important}
+ html body #curatorModal .cm-control-sidebar #cmSummary>.cm-stat{font-size:12px!important}
+ html body #curatorModal .cm-control-sidebar #cmSummary>.cm-stat strong{font-size:20px!important}
+ html body #curatorModal .cm-control-sidebar #cmLinkedNotice:not([hidden]),html body #curatorModal .cm-control-sidebar>#cmMessage{font-size:11px!important;line-height:1.15!important;padding:2px 5px!important}
+ html body #curatorModal .cm-control-sidebar>#cmGroupColumnForm:not([hidden]){gap:3px!important;padding:4px!important}
+ html body #curatorModal .cm-control-sidebar #cmGroupColumnForm>label{font-size:11px!important}
+}
+@media(max-width:800px){html body #curatorModal .cm-control-sidebar #cmLinkedNotice:not([hidden]),html body #curatorModal .cm-control-sidebar>#cmMessage{font-size:11px!important}html body #curatorModal .cm-control-sidebar #cmSummary>.cm-stat{font-size:12px!important}}
+</style>
