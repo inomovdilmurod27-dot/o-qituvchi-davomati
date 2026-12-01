@@ -8093,7 +8093,7 @@ body #dataCollectionModal button[aria-label*="ordam"] {
     <p><strong>Guruhning to‘liq nomi.</strong> Guruhning rasmiy nomi.</p>
     <p><strong>Guruhning qisqartirilgan nomi.</strong> Jadvalda ishlatiladigan qisqa nom.</p>
     <p><strong>Ta’lim shakli.</strong> Masalan, kunduzgi yoki sirtqi.</p>
-    <p><strong>Talabalar soni.</strong> Guruhdagi talabalar soni.</p>
+    <p>Talabalar soni dars jadvali va talabalar ro‘yxati orqali boshqariladi; bu bo‘limda qayta kiritilmaydi.</p>
     <p><strong>Boshlanish haftasi.</strong> Guruh o‘qishni boshlaydigan hafta.</p>
     <p><strong>Tugash haftasi.</strong> Guruh o‘qiydigan oxirgi hafta.</p>
     <p><strong>Boshlanish juftligi.</strong> Dars qo‘yish mumkin bo‘lgan birinchi juftlik.</p>
@@ -8139,7 +8139,7 @@ body #dataCollectionModal button[aria-label*="ordam"] {
 <option value="boshqa">Boshqa</option>
 </select>
 </label></div>
-<div><label>Talabalar soni<input id="groupStudySize" min="1" placeholder="Masalan: 25" type="number"/></label></div>
+
 </div>
 <div class="schedule-field-panel"><h4>O‘qish davri va joyi</h4>
 <div><label>Boshlanish haftasi<input id="groupStudyStartWeek" min="1" type="number" value="1"/></label></div>
@@ -8363,7 +8363,7 @@ body #dataCollectionModal button[aria-label*="ordam"] {
 </details>
 
 <input id="managerEditId" type="hidden"/>
-<div class="full"><label>F.I.Sh.<input id="managerName" placeholder="Kafedra mudiri F.I.Sh."/></label></div>
+<div class="full"><label>F.I.Sh.<input id="managerName" list="masterManagerNames" autocomplete="off" placeholder="Mavjud o‘qituvchini tanlang"/><datalist id="masterManagerNames"></datalist></label></div>
 <div><label>Login<input id="managerLogin" placeholder="masalan: ekologiya_mudir"/></label></div>
 <div><label>Parol<input id="managerPassword" placeholder="1 ta yoki undan ko‘p belgi" type="password"/></label></div>
 <div class="full"><label>Kafedra<select id="managerDepartment"></select></label></div>
@@ -8428,11 +8428,8 @@ function singleDateDayName(dateStr){
 }
 
 let currentWeek="surat";
-let db=JSON.parse(localStorage.getItem("dispatchDB")||"null")||{
- teachers:[],
- rooms:[],
- history:[]
-};
+let startupStorageError=null;
+let db=(()=>{try{const raw=localStorage.getItem('dispatchDB');if(raw){const data=JSON.parse(raw);if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Invalid cached database');return data;}}catch(e){startupStorageError=e;console.error('Lokal baza o‘qilmadi',e);}return {teachers:[],rooms:[],history:[]};})();
 // Sahifa ochilgan paytdagi eski lokal holatni faqat bir martalik cloud migratsiyasi uchun saqlaymiz.
 // Keyingi ishga tushishlarda Firestore yagona asosiy manba bo‘ladi.
 const startupLocalDBSnapshot = JSON.parse(JSON.stringify(db||{}));
@@ -8530,6 +8527,7 @@ async function syncFastLoginUsers(force=false){
   setFastLoginUsers(users);
   if(!users.length)return;
   if(!force && !changed)return;
+  if(!cloudReady||!lastCloudState||!jsonSame(cleanLoginUsers(lastCloudState.users||[]),users))return;
   try{
     await loginUsersDoc.set({
       users,
@@ -8589,6 +8587,7 @@ function cloneJSON(value){
 function persistLocalDB(){
   applySurveyDeletionMarkers(db);
   try{
+    if(startupStorageError){const raw=localStorage.getItem('dispatchDB');if(raw!==null&&!localStorage.getItem('dispatchCorruptBackupV1'))localStorage.setItem('dispatchCorruptBackupV1',raw);startupStorageError=null;}
     localStorage.setItem("dispatchDB",JSON.stringify(db));
     return true;
   }catch(err){
@@ -8681,6 +8680,7 @@ function applySurveyDeletionMarkers(state){
 }
 function mergeCloudStates(base,local,remote){
   const merged=mergeCloudValue(base||{},local||{},remote||{});
+  linkedMergeCountRecords(base,local,remote,merged);
   applySurveyDeletionMarkers(merged);
   // currentUser qurilma/sessionga tegishli; boshqa foydalanuvchining sessiyasini qabul qilmaymiz.
   if(local?.currentUser)merged.currentUser=cloneJSON(local.currentUser);
@@ -8735,6 +8735,125 @@ function preserveLoginUsersOnBackupRestore(parsed,currentUsers){
 }
 
 /* ===== SEMESTR BO‘YICHA DARS JADVALLARINI ALOHIDA SAQLASH ===== */
+
+/* Shared live group catalogue: current year + semester + department. No historical
+   assignment or roster is allowed to create a group implicitly. */
+function linkedGroupKey(v){return String(v??'').normalize('NFKC').trim().toLocaleLowerCase('uz').replace(/ö/g,"o'").replace(/ğ/g,"g'").replace(/ş/g,'sh').replace(/ç/g,'ch').replace(/[‘’ʻʼ`´ʹ]/g,"'").replace(/\s+/g,' ');}
+function linkedGroupScope(year=db.settings?.academicYear,semester=db.settings?.semester){
+ const u=db.currentUser||{};return {year:String(year||'2026/2027'),semester:String(semester||'I-semestr'),department:String(u.role==='mudiri'?u.department||'':(['admin','superadmin'].includes(u.role)?db.adminActiveDepartment||db.settings?.activeDepartment||'':'')).trim()};
+}
+function linkedGroupCatalog(year,semester){
+ const scope=linkedGroupScope(year,semester),key=scope.year+'||'+scope.semester,active=key===semesterPeriodKey(), map=new Map(),alias=new Map(),issues=[];
+ const arr=x=>Array.isArray(x)?x:[], name=x=>typeof x==='string'?x:x?.groupShortName||x?.group||x?.name||x?.title||x?.code||'', n=linkedGroupKey;
+ const issue=(code,group,detail,extra={})=>issues.push({code,group:String(group||'—'),detail,...extra});
+ const bucket=db.groupStudyProfiles?.[key]||{};
+ const add=(v,source,size=0,p=null)=>{const k=n(v);if(!k)return;const id=alias.get(k)||k;let g=map.get(id);if(!g){g={name:String(v).trim(),size:0,profile:null,sources:[],sizes:[],sizeSources:[]};map.set(id,g);}if(!g.sources.includes(source))g.sources.push(source);if(Number(size)>0){if(!g.sizes.includes(Number(size)))g.sizes.push(Number(size));if(!g.sizeSources.some(x=>x.source===source&&x.value===Number(size)))g.sizeSources.push({source,value:Number(size)});}if(p){g.name=String(v).trim();g.profile=p;}g.size=Math.max(g.size,Number(size)||0);return g;};
+ const profiles=Object.values(bucket).filter(p=>p&&typeof p==='object'&&(!scope.department||!p.department||n(p.department)===n(scope.department)));
+ for(const p of profiles){const v=name(p),k=n(v);if(!k)continue;if(map.has(k)&&map.get(k).profile!==p)issue('duplicate',v,'Bir davrda takroriy guruh profili.');add(v,'Guruh davri',0,p);}
+ const aliases=new Map();for(const p of profiles){const k=n(name(p));for(const v of [p.group,p.groupShortName,p.groupFullName,p.fullName]){const a=n(v);if(!a||a===k)continue;if(!aliases.has(a))aliases.set(a,new Set());aliases.get(a).add(k);}}
+ for(const [a,keys] of aliases){if(keys.size===1&&!map.has(a))alias.set(a,[...keys][0]);else if(keys.size>1)issue('alias',a,'Bir nom bir nechta guruhga mos keladi; qisqartmalarni tekshiring.');}
+ const scan=(lessons)=>{for(const l of arr(lessons)){if(!l||l.cancelled)continue;const names=[l.group,...arr(l.additionalGroups)].filter(Boolean);for(const v of names)add(v,'Dars jadvali',names.length===1?l.groupSize:0);}};
+ if(active){for(const t of arr(db.teachers)){if(scope.department&&t.department&&n(t.department)!==n(scope.department))continue;scan(t.schedule);}}
+ else {const snap=db.semesterSchedules?.[key];if(snap){if(scope.department){for(const ls of Object.values(snap.departments?.[scope.department]||{}))scan(ls);}else {for(const ls of Object.values(snap.topLevel||{}))scan(ls);for(const dep of Object.values(snap.departments||{}))for(const ls of Object.values(dep||{}))scan(ls);}}}
+ for(const g of arr(db.groups)){const v=name(g);if(!v)continue;const y=g?.academicYear||g?.year,sem=g?.semester;if(scope.department&&g?.department&&n(g.department)!==n(scope.department))continue;if(y===scope.year&&sem===scope.semester)add(v,'Guruhlar bazasi',g?.size||g?.studentCount||g?.groupSize);else if(!y&&!sem&&!map.has(alias.get(n(v))||n(v))&&!scope.department)issue('legacy',v,'Guruhlar bazasidagi yozuvda o‘quv yili va semestr belgilanmagan.');}
+ const resolve=v=>map.get(alias.get(n(v))||n(v));
+ for(const g of map.values()){
+  if(!g.profile)issue('profile',g.name,'Guruh katalogda mavjud, lekin tanlangan o‘quv yili va semestrda o‘qish davri profili yaratilmagan.',{source:g.sources.join(' / ')||'Guruhlar katalogi'});
+  if(g.sizes.length>1&&linkedSyncCount(g.name,scope.year,scope.semester)===null)issue('size',g.name,g.sizeSources.map(x=>x.source+': '+x.value+' ta').join('; ')+'.');
+  const unified=linkedSyncCount(g.name,scope.year,scope.semester),rec=db.linkedGroupCounts?.[key]?.[n(g.name)];
+  if(rec?.conflict)issue('syncConflict',g.name,'Bir saqlashda turli qiymatlar kiritildi: '+(rec.sources||[]).map(x=>x.source+': '+x.value+' ta').join('; ')+'.');
+  if(unified!==null){if(g.sizeSources.some(x=>x.value!==unified))issue('size',g.name,'Yagona son: '+unified+' ta; '+g.sizeSources.map(x=>x.source+': '+x.value+' ta').join('; ')+'.');g.size=unified;}else if(!g.sizes.length){const actual=linkedStudentRoster(g.name,scope.year).length;if(actual)g.size=actual;else if(!active&&Number(g.profile?.groupSize)>0)g.size=Number(g.profile.groupSize);}
+  const actual=linkedStudentRoster(g.name,scope.year).length;
+  if(!actual){const known=linkedStudentRoster(g.name,scope.year,true).length;if(!known)issue('rosterMissing',g.name,'Talabalar ro‘yxatida faol yoki avvaldan mavjud talaba yozuvi topilmadi.'+(g.size>0?' Yagona guruh soni: '+g.size+' ta.':''));else if(g.size>0)issue('rosterSize',g.name,'Yagona guruh soni: '+g.size+' ta; faol talabalar ro‘yxati: 0 ta (avvalgi yozuvlar yashirilgan yoki o‘chirilgan).');}
+  else if((unified!==null||g.sizes.length)&&actual!==g.size)issue('rosterSize',g.name,'Umumiy guruh soni: '+g.size+' ta; Talabalar ro‘yxati: '+actual+' ta; farq: '+Math.abs(g.size-actual)+' ta.');
+ }
+ const ids=new Set(arr(db.teachers).map(t=>String(t.id)));const seenAssignments=new Set();const otherIds=new Set(Object.values(db.departmentWorkspaces||{}).flatMap(w=>arr(w.teachers).map(t=>String(t.id))));
+ for(const a of arr(db.curatorAssignments)){if(a.year!==scope.year)continue;const resolved=resolve(a.group);if(resolved){const k=n(resolved.name);if(seenAssignments.has(k))issue('duplicateAssignment',a.group,'Bir guruhga bir nechta asosiy kurator yozuvi biriktirilgan.');seenAssignments.add(k);}if(!resolved){if(!scope.department||ids.has(String(a.teacherId)))issue('assignment',a.group,'Kurator biriktirilgan, lekin joriy davr guruhlari orasida yo‘q.');continue;}if(!ids.has(String(a.teacherId)))issue('teacher',a.group,otherIds.has(String(a.teacherId))?'Kurator boshqa kafedrada yoki faol ro‘yxatda yo‘q.':'Kurator o‘qituvchilar bazasida topilmadi.');}
+ for(const c of arr(db.curatorGroupCellValues)){if(c.year===scope.year&&!resolve(c.group)&&!scope.department)issue('groupCell',c.group,'Qo‘shimcha ustun ma’lumoti bor, lekin guruh joriy davrda yo‘q.');}
+ if(!scope.department){for(const r of [...arr(db.curatorStudents),...arr(db.students),...arr(db.studentRecords)]){if(r.year&&r.year!==scope.year)continue;const v=r.group||r.groupName||r.groupCode;if(v&&!resolve(v))issue('student',v,'Talabalar yozuvi bor, lekin joriy davr guruhlari orasida yo‘q.');}}
+ for(const t of arr(db.teachers)){const legacy=db.curatorPhones?.[String(t.id)],phone=String(t.phone||'').trim();const phoneKey=v=>String(v||'').replace(/\D/g,'').replace(/^998(?=\d{9}$)/,'');if(legacy&&phone&&phoneKey(legacy)!==phoneKey(phone))issue('phone',t.name,'Kuratorlik va o‘qituvchi kartasidagi telefon raqamlari farq qiladi.',{entity:'O‘qituvchi'});else if(legacy&&!phone)issue('phoneMissing',t.name,'Kuratorlikda telefon mavjud, o‘qituvchi kartasida esa kiritilmagan.',{entity:'O‘qituvchi'});}
+ return {scope,groups:[...map.values()].sort((a,b)=>a.name.localeCompare(b.name,'uz',{numeric:true})),issues:[...new Map(issues.map(i=>[JSON.stringify(i),i])).values()],resolve};
+}
+function linkedStudentRoster(group,year=db.settings?.academicYear,includeHidden=false){
+ const arr=x=>Array.isArray(x)?x:[],n=linkedGroupKey,records=[...arr(db.students),...arr(db.studentRecords),...arr(db.curatorStudents)];
+ for(const g of arr(db.groups))if(g&&typeof g==='object')for(const st of arr(g.students))records.push({...st,year:st.year||g.year||g.academicYear,group:st.group||g.name||g.group||g.title||g.code});
+ const groupKey=linkedGroupKey(group),profiles=Object.entries(db.groupStudyProfiles||{}).filter(([k])=>k.startsWith(String(year)+'||')).flatMap(([,b])=>Object.values(b||{})),groupAliases=new Set([groupKey]);for(const p of profiles){if(linkedGroupKey(p.groupShortName||p.group)!==groupKey)continue;for(const v of [p.group,p.groupFullName,p.fullName]){const k=n(v);if(k&&!profiles.some(other=>n(other.groupShortName||other.group)!==groupKey&&[other.groupShortName,other.group,other.groupFullName,other.fullName].some(x=>n(x)===k)))groupAliases.add(k);}}
+ const map=new Map();for(const r of records){if(!r||typeof r!=='object'||String(r.year||r.academicYear||db.settings?.academicYear||year)!==String(year))continue;const name=String(r.fullName||r.name||r.fio||[r.lastName,r.firstName,r.middleName].filter(Boolean).join(' ')||'').trim(),g=String(r.group||r.groupName||r.groupCode||'').trim();if(!name||!groupAliases.has(n(g)))continue;const key=n(name),old=map.get(key),phone=String(r.phone||r.phoneNumber||r.telephone||r.mobile||r.tel||'').trim();map.set(key,{id:r.id||key,name,group:g,phone:arr(db.curatorStudents).includes(r)?phone:(phone||old?.phone||''),local:arr(db.curatorStudents).includes(r)});}
+ return [...map.values()].filter(r=>includeHidden||!arr(db.curatorHiddenStudents).some(h=>groupAliases.has(n(h.group))&&n(h.studentKey)===n(r.name)&&String(h.year||db.settings?.academicYear||year)===String(year))).sort((a,b)=>a.name.localeCompare(b.name,'uz'));
+}
+function linkedRenameGroup(oldName,newName){
+ const n=linkedGroupKey,old=n(oldName),next=n(newName),scope=linkedGroupScope(),pk=scope.year+'||'+scope.semester,arr=x=>Array.isArray(x)?x:[];if(old===next)return '';
+ if(linkedGroupCatalog().resolve(newName))return 'Yangi nom boshqa guruhga tegishli.';
+ const refs=l=>[l?.group,...arr(l?.additionalGroups)].some(v=>n(v)===old);
+ for(const [key,b] of Object.entries(db.groupStudyProfiles||{}))if(key!==pk&&Object.values(b||{}).some(p=>n(p?.groupShortName||p?.group)===old))return 'Guruh boshqa o‘quv davrida ham mavjud. Tarixiy bog‘lanishlarni buzmaslik uchun nom o‘zgartirish bloklandi.';
+ for(const [key,snap] of Object.entries(db.semesterSchedules||{}))if(key!==pk&&[...Object.values(snap.topLevel||{}),...Object.values(snap.departments||{}).flatMap(x=>Object.values(x||{}))].some(ls=>arr(ls).some(refs)))return 'Guruh boshqa davr jadvalida mavjud. Nomni o‘zgartirish uchun davrlar bog‘lanishini aniqlashtiring.';
+ for(const [dep,ws] of Object.entries(db.departmentWorkspaces||{}))if(scope.department&&n(dep)!==n(scope.department)&&arr(ws.teachers).some(t=>arr(t.schedule).some(refs)))return 'Guruh boshqa kafedra jadvalida mavjud. Nomni o‘zgartirish bloklandi.';
+ for(const r of [...arr(db.curatorStudents),...arr(db.students),...arr(db.studentRecords),...arr(db.curatorStudentCellValues)])if(n(r.group||r.groupName||r.groupCode)===old&&(r.year||r.academicYear)&&String(r.year||r.academicYear)!==scope.year)return 'Guruhning boshqa o‘quv yilidagi talaba ma’lumoti mavjud. Nomni o‘zgartirish bloklandi.';
+ for(const a of arr(db.curatorAssignments))if(n(a.group)===old&&a.year!==scope.year)return 'Guruhning boshqa yilda kurator biriktirishi mavjud. Tarixiy ma’lumotlar sabab nom o‘zgartirish bloklandi.';
+ for(const r of arr(db.dataCollection?.requests))if(JSON.stringify(r).toLocaleLowerCase('uz').includes(old))return 'Guruh nomi so‘rovda ishlatilgan. Avval so‘rov bog‘lanishini aniqlashtiring.';
+ const update=(r)=>{for(const k of ['group','groupName','groupCode'])if(n(r?.[k])===old)r[k]=newName;};
+ const updateLesson=l=>{update(l);if(Array.isArray(l.additionalGroups))l.additionalGroups=l.additionalGroups.map(v=>n(v)===old?newName:v);};
+ for(const t of arr(db.teachers))for(const l of arr(t.schedule))updateLesson(l);
+ for(const ws of Object.values(db.departmentWorkspaces||{}))for(const t of arr(ws.teachers))for(const l of arr(t.schedule))updateLesson(l);
+ for(const key of ['curatorAssignments','curatorGroupCellValues','curatorStudents','curatorStudentColumns','curatorStudentCellValues','curatorHiddenStudents','students','studentRecords'])for(const r of arr(db[key]))if(!r.year||r.year===scope.year)update(r);
+ const countBucket=db.linkedGroupCounts?.[pk];if(countBucket?.[old]){countBucket[next]={...countBucket[old],group:newName};delete countBucket[old];}
+ if(Array.isArray(db.groups))db.groups=db.groups.map(g=>{if(typeof g==='string')return n(g)===old?newName:g;update(g);for(const k of ['name','title','code'])if(n(g[k])===old)g[k]=newName;for(const st of arr(g.students))update(st);return g;});
+ return '';
+}
+function linkedGroupNames(year,semester){return linkedGroupCatalog(year,semester).groups.map(g=>g.name);}
+/* Diagnostics are read-only; missing information is not a conflict. */
+function linkedDiagnosticMeta(i){
+ const m={
+  profile:['missing','O‘qish davri belgilanmagan','Guruh davri','Guruh davri → guruhni qidiring → Sozlash. Yo‘nalish, haftalar va binolarni kiriting, saqlang.'],
+  rosterMissing:['missing','Talabalar ro‘yxati kiritilmagan','Kuratorlik → Talabalar','Kuratorlik → guruhdagi Talabalar soni → Talabalar importi yoki qo‘lda kiritish. Agar guruhda talaba yo‘q bo‘lsa, dars jadvalidagi sonni ham tekshiring.'],
+  phoneMissing:['missing','O‘qituvchi telefoni kiritilmagan','O‘qituvchi kartasi / Kuratorlik','O‘qituvchi ma’lumotlarini ochib, amaldagi telefon raqamini kiriting.'],
+  syncConflict:['conflict','Bir vaqtda turli sonlar kiritildi','Dars jadvali / Talabalar','Kuratorlik → Talabalar ro‘yxatini tekshiring va yangilang.'],
+  size:['conflict','Talabalar soni turlicha','Dars jadvali / Guruhlar bazasi','Kuratorlik → Talabalar ro‘yxatini to‘ldiring. Son avtomatik qayta hisoblanadi.'],
+  rosterSize:['conflict','Talabalar soni ro‘yxatga mos emas','Dars jadvali / Kuratorlik → Talabalar','Talabalar ro‘yxatini ochib, yetishmayotgan yoki ortiqcha yozuvlarni tekshiring. Sonni dars jadvalida emas, talabalar ro‘yxatida tuzating.'],
+  duplicate:['conflict','Takroriy guruh profili','Guruh davri','Bir xil nomdagi guruh profillarini solishtiring. To‘g‘ri yozuvni saqlang; takroriy profilni faqat bog‘lanishlarini tekshirgandan keyin olib tashlang.'],
+  alias:['conflict','Guruh nomi bir nechta profilga mos','Guruh davri','Guruh davrida bir xil nom yoki qisqartma ishlatilgan profillarni toping va ularni farqlang.'],
+  duplicateAssignment:['conflict','Takroriy kurator biriktirishi','Kuratorlik','Guruh uchun asosiy kurator yozuvlarini tekshiring. Ziddiyatli biriktirishni zaxira nusxadan keyin tuzating.'],
+  teacher:['review','Kurator faol o‘qituvchilar ro‘yxatida topilmadi','Kuratorlik / O‘qituvchilar','Kafedra va o‘quv yilini tekshiring. O‘qituvchi boshqa kafedrada bo‘lishi mumkin; zarur bo‘lsa amaldagi kuratorni tanlang.'],
+  assignment:['review','Biriktirilgan guruh tanlangan semestrda topilmadi','Kuratorlik / Guruh davri / Dars jadvali','O‘quv yili, semestr, kafedra va guruh nomini solishtiring. Biriktirish yillik bo‘lgani sabab boshqa semestrga tegishli bo‘lishi mumkin. Tarixiy yozuvni shoshilib o‘chirmang.'],
+  groupCell:['review','Qo‘shimcha ustundagi guruh topilmadi','Kuratorlik → qo‘shimcha ustunlar / Guruh davri','Guruh nomi va davrini tekshiring. Yillik yozuv boshqa semestrga tegishli bo‘lsa, uni saqlang.'],
+  student:['review','Talaba yozuvidagi guruh topilmadi','Talabalar / Guruh davri','Talabaning guruh nomi, o‘quv yili va semestrini tekshiring. Tarixiy yozuvni o‘chirmasdan tegishli davrni tanlang.'],
+  legacy:['review','Eski guruh yozuvining davri noma’lum','Guruhlar bazasi / Guruh davri','Guruhning qaysi yil va semestrga tegishli ekanini aniqlang. Joriy davrga tegishli bo‘lsa Guruh davrida tegishli profilni yarating.'],
+  phone:['conflict','Telefon raqamlari mos emas','O‘qituvchi kartasi / Kuratorlik','Amaldagi telefon raqamini aniqlang. O‘qituvchi kartasida va Kuratorlikda saqlangan telefonni solishtiring, to‘g‘ri raqamni saqlang.']
+ }[i.code]||['review','Bog‘lanishni tekshirish kerak','Tegishli modul','Yozuvning davri va manbasini tekshiring.'];
+ return {status:m[0],label:m[1],where:m[2],fix:m[3],...i};
+}
+function linkedGroupNotice(el,year,semester){
+ if(!el)return;
+ const count=c=>{const records=c.issues.map(linkedDiagnosticMeta);return {records,conflict:records.filter(i=>i.status==='conflict').length,missing:records.filter(i=>i.status==='missing').length,review:records.filter(i=>i.status==='review').length};};
+ const c=linkedGroupCatalog(year,semester),n=count(c);
+ el.textContent=c.scope.year+' · '+c.scope.semester+' · '+c.groups.length+' ta guruh · '+n.conflict+' ta nomuvofiqlik · '+n.missing+' ta to‘ldirilmagan · '+n.review+' ta tekshirish kerak';
+ el.style.color=n.conflict?'#b42318':(n.missing||n.review?'#a16207':'#067647');
+ el.title='Sabablar, manbalar va bartaraf etish yo‘lini ko‘rish uchun bosing.';
+ el.onclick=()=>{
+  let current=linkedGroupCatalog(year,semester),info=count(current);
+  const d=document.createElement('dialog');d.className='linked-diagnostic-dialog';d.style.cssText='width:min(1020px,94vw);max-width:94vw;max-height:88vh;padding:0;border:1px solid #cbd5e1;border-radius:10px;color:#173b57;overflow:hidden';
+  const make=(tag,txt,css,parent)=>{const e=document.createElement(tag);if(txt!=null)e.textContent=txt;if(css)e.style.cssText=css;if(parent)parent.append(e);return e;};
+  const header=make('div',null,'padding:14px 16px;border-bottom:1px solid #dbe5ed;background:#f5f9fc',d);
+  const top=make('div',null,'display:flex;align-items:center;justify-content:space-between;gap:10px',header);
+  make('h3','Ma’lumotlar bog‘lanishi','margin:0;font-size:17px',top);
+  const close=make('button','×','font-size:22px;line-height:1;border:1px solid #cbd5e1;border-radius:5px;background:white;width:32px;height:32px',top);close.type='button';close.setAttribute('aria-label','Yopish');close.onclick=()=>d.close();
+  make('div',current.scope.year+' · '+current.scope.semester+' · '+(current.scope.department||'Kafedra filtri yo‘q')+' · '+current.groups.length+' ta guruh','font-size:12px;margin:5px 0',header);
+  const summary=make('div',null,'display:flex;flex-wrap:wrap;gap:6px;margin:8px 0',header);
+  let selected='all';const buttons=[];
+  const labels=[['all','Barchasi',info.records.length,'#344054'],['conflict','Nomuvofiq',info.conflict,'#b42318'],['missing','To‘ldirilmagan',info.missing,'#a16207'],['review','Tekshirish kerak',info.review,'#475569']];
+  for(const [status,label,total,color] of labels){const btn=make('button',label+' ('+total+')','padding:5px 9px;background:white;border:1px solid #cbd5e1;border-radius:5px;color:'+color,summary);btn.type='button';buttons.push([status,btn,label]);btn.onclick=()=>{selected=status;render();};}
+  const search=make('input',null,'width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:5px',header);search.type='search';search.placeholder='Guruh, o‘qituvchi, sabab yoki modulni qidirish…';search.setAttribute('aria-label','Nomuvofiqliklarni qidirish');
+  make('div','To‘ldirilmagan ma’lumot nomuvofiqlik emas. Tekshirish kerak bo‘lgan yozuvlar ham alohida hisoblanadi.','font-size:11px;color:#64748b;margin-top:6px',header);
+  const body=make('div',null,'overflow:auto;max-height:calc(88vh - 185px);padding:8px 16px 12px',d);
+  const result=make('div',null,'font-size:12px;color:#64748b;margin:3px 0 8px',body);
+  const table=make('table',null,'width:100%;table-layout:fixed;border-collapse:collapse;font-size:12px',body);const head=make('thead',null,'position:sticky;top:0;z-index:1',table);const tr=make('tr',null,null,head);
+  for(const [label,width] of [['Guruh / o‘qituvchi','17%'],['Holat va aniq sabab','34%'],['Qayerda?','19%'],['Qanday bartaraf etiladi?','30%']])make('th',label,'width:'+width+';padding:7px;text-align:left;background:#e8f1f8',tr);
+  const rows=make('tbody',null,null,table);
+  function render(){current=linkedGroupCatalog(year,semester);info=count(current);for(const [status,btn,label] of buttons){btn.textContent=label+' ('+(status==='all'?info.records.length:info[status])+')';btn.setAttribute('aria-pressed',String(status===selected));btn.style.background=status===selected?'#e2edf6':'white';btn.style.fontWeight=status===selected?'700':'400';}const q=linkedGroupKey(search.value);const visible=info.records.filter(i=>(selected==='all'||i.status===selected)&&(!q||linkedGroupKey([i.group,i.label,i.detail,i.where,i.fix,i.source].join(' ')).includes(q)));result.textContent=visible.length+' ta yozuv ko‘rsatildi';rows.replaceChildren();for(const i of visible){const r=make('tr',null,'vertical-align:top',rows);const cell=()=>make('td',null,'padding:8px 7px;vertical-align:top;overflow-wrap:anywhere;border-bottom:1px solid #dbe5ed',r);make('strong',i.group,null,cell());const reason=cell(),color=i.status==='conflict'?'#b42318':i.status==='missing'?'#a16207':'#475569';make('strong',i.label,'display:block;color:'+color,reason);make('div',i.detail,'margin-top:3px',reason);const where=cell();make('div',i.where,'font-weight:600',where);if(i.source)make('div','Topilgan manba: '+i.source,'font-size:11px;margin-top:4px;color:#64748b',where);make('div',i.fix,null,cell());}if(!visible.length){const r=make('tr',null,null,rows),td=make('td',info.records.length?'Mos yozuv topilmadi.':'Tekshirilgan bog‘lanishlarda muammo topilmadi.','padding:16px;text-align:center;color:#067647',r);td.colSpan=4;}}
+  search.addEventListener('input',render);document.addEventListener('linked-count-refresh',render);d.addEventListener('close',()=>{document.removeEventListener('linked-count-refresh',render);d.remove();el.focus({preventScroll:true});},{once:true});document.body.append(d);render();d.showModal();
+ };
+}
+
 function semesterPeriodKey(year=db.settings?.academicYear, semester=db.settings?.semester){
   return `${String(year||"2026/2027").trim()}||${String(semester||"I-semestr").trim()}`;
 }
@@ -8819,9 +8938,142 @@ function applySemesterSchedules(key=semesterPeriodKey()){
 }
 ensureSemesterSchedules();
 
+/* One live value per group and academic period. Existing divergent records are
+   not silently migrated: an actual edit supplies the new value. */
+let linkedSyncBaseline=null;let linkedSyncPending=[];
+function linkedSyncExplicitCount(group,value,source){linkedSyncPending.push({period:semesterPeriodKey(),group,value,source});}
+function linkedSyncNumber(v){if(v==null||String(v).trim()==='')return null;const n=Number(v);return Number.isSafeInteger(n)&&n>=0?n:null;}
+function linkedSyncArray(v){return Array.isArray(v)?v:[];}
+function linkedSyncState(){
+ const period=semesterPeriodKey(),year=period.split('||')[0],n=linkedGroupKey,a=linkedSyncArray;
+ const profiles=Object.values(db.groupStudyProfiles?.[period]||{}).filter(p=>p&&typeof p==='object'),aliases=new Map(),primary=new Map();
+ for(const p of profiles){const key=n(p.groupShortName||p.group);if(!key)continue;primary.set(key,(primary.get(key)||0)+1);for(const v of [p.group,p.groupShortName,p.groupFullName,p.fullName]){const alias=n(v);if(!alias)continue;if(!aliases.has(alias))aliases.set(alias,new Set());aliases.get(alias).add(key);}}
+ const resolve=v=>{const k=n(v),matches=aliases.get(k);if(!k)return '';if(matches&&matches.size!==1)return '';const key=matches?[...matches][0]:k;return (primary.get(key)||0)>1?'':key;};
+ const sizes=[],lessons=[],teachers=[],names=new Map(),legacyProfiles=new Map(),seenTeachers=new Set(),seenLessons=new Set();
+ const remember=(k,v)=>{if(k&&!names.has(k))names.set(k,String(v||k));};
+ for(const p of profiles){const k=resolve(p.groupShortName||p.group);if(!k)continue;remember(k,p.groupShortName||p.group);if(Object.prototype.hasOwnProperty.call(p,'groupSize'))legacyProfiles.set(k,p);}
+ const scanTeachers=(list,workspace)=>{for(const t of a(list)){if(!t||typeof t!=='object')continue;const tid=String(t.id??'');if(tid&&!seenTeachers.has(t)){seenTeachers.add(t);teachers.push({id:tid,ref:t,workspace});}
+  for(const l of a(t.schedule)){if(!l||l.cancelled||seenLessons.has(l))continue;seenLessons.add(l);const raw=[l.group,...a(l.additionalGroups)].filter(Boolean),keys=[...new Set(raw.map(resolve))];if(!keys.length||keys.includes(''))continue;raw.forEach(v=>remember(resolve(v),v));lessons.push({ref:l,keys,teacher:t});if(keys.length===1)sizes.push({key:keys[0],id:'lesson:'+String(t.department||workspace)+':'+tid+':'+String(l.id??l.subject+'|'+l.day+'|'+l.pair),ref:l,field:'groupSize',source:'Dars jadvali'});}
+ }};
+ scanTeachers(db.teachers,'active');for(const [dep,w] of Object.entries(db.departmentWorkspaces||{}))scanTeachers(w?.teachers,'dep:'+dep);
+ for(const g of a(db.groups)){if(!g||typeof g!=='object')continue;const y=g.academicYear||g.year,sem=g.semester;if(y!==year||sem!==period.split('||')[1])continue;const label=g.groupShortName||g.group||g.name||g.title||g.code,k=resolve(label);if(!k)continue;remember(k,label);for(const f of ['size','studentCount','groupSize'])if(Object.prototype.hasOwnProperty.call(g,f))sizes.push({key:k,id:'group:'+String(g.id??k)+':'+f,ref:g,field:f,source:'Guruhlar bazasi'});}
+ const countMap=db.linkedGroupCounts?.[period]||{};
+ for(const [key,rec] of Object.entries(countMap))if(rec&&resolve(key))remember(resolve(key),rec.group||key);
+ const values=new Map(),rosters=new Map(),phones=new Map();
+ for(const r of sizes){const value=linkedSyncNumber(r.ref[r.field]);if(!values.has(r.id))values.set(r.id,{key:r.key,value,source:r.source});}
+ for(const [k,label] of names)rosters.set(k,linkedStudentRoster(label,year).length);
+ for(const t of teachers){const phone=t.ref.phone??t.ref.telephone??t.ref.mobile??t.ref.tel;const k=String(t.ref.department||t.workspace)+':'+t.id;if(!phones.has(k))phones.set(k,{id:t.id,phone:phone==null?null:String(phone),name:String(t.ref.name||t.ref.fullName||''),short:String(t.ref.short||'')});}
+ return {period,year,resolve,sizes,lessons,teachers,names,values,rosters,phones,legacyProfiles};
+}
+function linkedSyncReset(){linkedSyncBaseline=linkedSyncState();}
+function linkedSyncCount(group,year,semester){const key=String(year||db.settings?.academicYear)+'||'+String(semester||db.settings?.semester);const rec=db.linkedGroupCounts?.[key]?.[linkedGroupKey(group)];return rec&&!rec.conflict?linkedSyncNumber(rec.value):null;}
+function linkedSyncApply(){
+ const now=linkedSyncState(),old=linkedSyncBaseline;
+ if(!old||old.period!==now.period)linkedSyncBaseline=now;
+ const prev=linkedSyncBaseline;
+ const candidates=new Map(),add=(key,value,source)=>{if(value==null||!key)return;if(!candidates.has(key))candidates.set(key,[]);candidates.get(key).push({value,source});};
+
+ for(const [key,count] of now.rosters)if(prev.rosters.has(key)&&prev.rosters.get(key)!==count)add(key,count,'Talabalar ro‘yxati');
+ const explicit=new Map();for(const x of linkedSyncPending.splice(0)){const key=now.resolve(x.group),value=linkedSyncNumber(x.value);if(x.period===now.period&&key&&value!==null)explicit.set(key,{value,source:x.source});}for(const [key,x] of explicit)if(x.source==='Talabalar ro‘yxati')candidates.set(key,[x]);
+ let changed=false;
+ if(candidates.size){db.linkedGroupCounts??={};const bucket=db.linkedGroupCounts[now.period]??={};
+  for(const [key,items] of candidates){const vals=[...new Set(items.map(x=>x.value))],name=now.names.get(key)||key;
+   if(vals.length!==1){bucket[key]={...bucket[key],group:name,conflict:true,sources:items,updatedAt:new Date().toISOString()};changed=true;continue;}
+   const value=vals[0];bucket[key]={group:name,value,source:items.map(x=>x.source).filter((x,i,a)=>a.indexOf(x)===i).join(' / '),updatedAt:new Date().toISOString(),updatedBy:String(db.currentUser?.name||'')};
+   for(const r of now.sizes)if(r.key===key)r.ref[r.field]=value;changed=true;
+  }
+  // Combined lectures: never interpret the total as a single group's count.
+  const valueFor=k=>{const rec=bucket[k];if(rec?.conflict)return null;if(rec&&linkedSyncNumber(rec.value)!==null)return rec.value;const vals=[...new Set(now.sizes.filter(r=>r.key===k).map(r=>linkedSyncNumber(r.ref[r.field])).filter(v=>v!==null&&v>0))];return vals.length===1?vals[0]:null;};
+  for(const l of now.lessons){if(l.keys.length<2||!l.keys.some(k=>candidates.has(k)))continue;const vals=l.keys.map(valueFor);if(vals.every(v=>v!==null))l.ref.groupSize=vals.reduce((a,b)=>a+b,0);}
+ }
+ // Teacher contact fields use the stable teacher ID, not the name.
+ const updates=new Map();for(const [key,t] of now.phones){const before=prev.phones.get(key);if(!before)continue;for(const f of ['phone','name','short'])if(t[f]!==before[f]&&t[f]!==null){const k=t.id+'|'+f;if(!updates.has(k))updates.set(k,{id:t.id,field:f,values:new Set()});updates.get(k).values.add(t[f]);}}
+ for(const u of updates.values()){if(u.values.size!==1)continue;const value=[...u.values][0];for(const t of now.teachers)if(t.id===u.id){t.ref[u.field]=value;if(u.field==='phone')for(const f of ['telephone','mobile','tel'])if(f in t.ref)t.ref[f]=value;}
+  if(u.field==='phone'){db.curatorPhones??={};db.curatorPhones[u.id]=value;for(const a of linkedSyncArray(db.curatorAssignments))if(String(a.teacherId)===u.id&&a.year===now.year)a.phone=value;}
+  changed=true;
+ }
+ changed=linkedSyncReconcile()||changed;linkedSyncReset();return changed;
+}
+/* Reconcile actual stored mirrors, not merely diagnostic output. Legacy profile counts are migrated only if no other count exists;
+   group-study settings are never a count source. Never guess between
+   conflicting timetable-only values. Historical periods are not changed. */
+function masterGroupProfile(group){const k=linkedGroupKey(group),ps=Object.values(db.groupStudyProfiles?.[semesterPeriodKey()]||{}).filter(p=>p&&[p.group,p.groupShortName,p.groupFullName,p.fullName].some(v=>linkedGroupKey(v)===k));return ps.length===1?ps[0]:null;}
+function masterRoom(name,building,id,rooms=db.rooms){const a=linkedSyncArray(rooms);if(id!==undefined&&id!==null&&String(id)!==''){const r=a.filter(r=>String(r.id)===String(id));if(r.length===1)return r[0];}const ns=a.filter(r=>normalizePhysicalRoom(r.name)===normalizePhysicalRoom(name)&&(!building||normalizeBuilding(r.building)===normalizeBuilding(building)));return ns.length===1?ns[0]:null;}
+function masterLesson(l,rooms=db.rooms){const p=masterGroupProfile(l.group);if(p){l.group=p.groupShortName||p.group;l.educationType=p.educationType||'kunduzgi';if(l.educationType==='sirtqi'){l.startWeek=Number(p.startWeek||1);l.endWeek=Number(p.endWeek||db.settings?.semesterWeeks||16);}}
+ if(Array.isArray(l.additionalGroups))l.additionalGroups=[...new Set(l.additionalGroups.map(g=>{const q=masterGroupProfile(g);return q?.groupShortName||q?.group||g;}))].filter(g=>linkedGroupKey(g)!==linkedGroupKey(l.group));
+ const r=masterRoom(l.room,l.roomBuilding,l.roomId,rooms);if(r){l.roomId=r.id;l.room=r.name;l.roomBuilding=r.building||'';}return l;}
+function masterLessonInput(l){const rawGroups=[l.group,...linkedSyncArray(l.additionalGroups)].filter(Boolean);const groups=[...new Map(rawGroups.map(g=>[linkedGroupKey(masterGroupProfile(g)?.groupShortName||masterGroupProfile(g)?.group||g),g])).values()];if(!groups.length||groups.some(g=>!masterGroupProfile(g)))return 'Guruh davrida mavjud guruhni tanlang: '+groups.filter(g=>!masterGroupProfile(g)).join(', ');const counts=groups.map(g=>{const p=masterGroupProfile(g);return linkedSyncCount(p.groupShortName||p.group);});if(counts.some(x=>x===null))return 'Talabalar soni aniqlanmagan. Kuratorlik → Talabalar ro‘yxatini to‘ldiring.';const r=masterRoom(l.room,l.roomBuilding,l.roomId);if(!r)return 'Xonalar bo‘limida mavjud xona va binoni tanlang.';masterLesson(l);l.groupSize=counts.reduce((a,b)=>a+b,0);return '';}
+function linkedSyncReconcile(){
+ const now=linkedSyncState(),pk=now.period;let changed=false;
+ db.linkedGroupCounts??={};const bucket=db.linkedGroupCounts[pk]??={};
+ const values=new Map();
+ const set=(ref,field,value)=>{if(ref[field]!==value){ref[field]=value;changed=true;}};
+ for(const [k,name] of now.names){
+  const refs=now.sizes.filter(r=>r.key===k),record=bucket[k];
+  let value=record&&!record.conflict?linkedSyncNumber(record.value):null;
+  const rosterKnown=linkedStudentRoster(name,now.year,true).length>0||linkedSyncArray(db.curatorHiddenStudents).some(h=>now.resolve(h.group)===k&&String(h.year||now.year)===now.year);
+  if(rosterKnown){const actual=now.rosters.get(k)||0;if(value!==actual||record?.conflict||record?.source!=='Talabalar ro‘yxati'){bucket[k]={group:name,value:actual,source:'Talabalar ro‘yxati',updatedAt:new Date().toISOString()};changed=true;}value=actual;}
+  else if(record?.conflict)continue; // no roster or reliable previous count
+  if(value===null){
+   const profile=now.legacyProfiles.get(k);
+   const vals=[...new Set(refs.map(r=>linkedSyncNumber(r.ref[r.field])).filter(v=>v!==null&&v>0))];
+   if(vals.length===1)value=vals[0];
+   else if(vals.length===0&&now.rosters.get(k)>0)value=now.rosters.get(k);
+   else if(vals.length===0&&linkedSyncNumber(profile?.groupSize)>0)value=linkedSyncNumber(profile.groupSize);
+   if(value===null)continue;
+   bucket[k]={group:name,value,source:vals.length?'Mavjud yagona qiymat':now.rosters.get(k)>0?'Talabalar ro‘yxati':'Eski son (ko‘chirildi)',updatedAt:'',legacyFallback:!vals.length&&!now.rosters.get(k),initialized:true};changed=true;
+  }
+  values.set(k,value);for(const r of refs)set(r.ref,r.field,value);
+  const legacy=now.legacyProfiles.get(k);if(legacy){delete legacy.groupSize;changed=true;}
+ }
+ const updateLesson=(l,keys)=>{if(!keys.length||keys.some(k=>!k||!values.has(k)))return;set(l,'groupSize',keys.reduce((sum,k)=>sum+values.get(k),0));};
+ for(const l of now.lessons){updateLesson(l.ref,l.keys);const before=JSON.stringify(l.ref);const workspace=Object.values(db.departmentWorkspaces||{}).find(w=>linkedSyncArray(w.teachers).includes(l.teacher));masterLesson(l.ref,[...new Map([...linkedSyncArray(workspace?.rooms),...linkedSyncArray(db.rooms)].map(r=>[String(r.id),r])).values()]);if(before!==JSON.stringify(l.ref))changed=true;}
+ // Keep manager display names linked by stable teacher ID, without changing credentials.
+ for(const u of linkedSyncArray(db.users).filter(u=>u.role==='mudiri')){const candidates=now.teachers.map(x=>x.ref).filter(t=>String(t.department||'')===String(u.department||''));const unique=[...new Map(candidates.map(t=>[String(t.id),t])).values()];const t=u.teacherId?unique.find(t=>String(t.id)===String(u.teacherId)):unique.filter(t=>linkedGroupKey(t.name)===linkedGroupKey(u.name)).length===1?unique.find(t=>linkedGroupKey(t.name)===linkedGroupKey(u.name)):null;if(t){set(u,'teacherId',String(t.id));set(u,'name',t.name);}}
+ // Contact copies are derived from the teacher record, not independent inputs.
+ for(const a of linkedSyncArray(db.curatorAssignments)){const t=now.teachers.find(x=>x.id===String(a.teacherId))?.ref;if(t&&a.year===now.year){const raw=t.phone??t.telephone??t.mobile??t.tel;if(raw!=null){const phone=String(raw);set(a,'phone',phone);db.curatorPhones??={};set(db.curatorPhones,String(t.id),phone);}}}
+ // The active semester has additional persisted mirror arrays. Update in place;
+ // do not rebuild other semesters or overwrite schedule metadata.
+ const snap=db.semesterSchedules?.[pk];if(snap){const arrays=[...Object.values(snap.topLevel||{}),...Object.values(snap.departments||{}).flatMap(x=>Object.values(x||{}))];for(const list of arrays)for(const l of linkedSyncArray(list)){if(!l||l.cancelled)continue;updateLesson(l,[...new Set([l.group,...linkedSyncArray(l.additionalGroups)].filter(Boolean).map(now.resolve))]);}}
+ return changed;
+}
+/* Merge entire count records atomically, rather than mixing value and timestamp
+   field-by-field. Explicit edits are newer than migrated legacy records. */
+function linkedMergeCountRecords(base,local,remote,merged){
+ const b=base?.linkedGroupCounts||{},l=local?.linkedGroupCounts||{},r=remote?.linkedGroupCounts||{};
+ if(!Object.keys(b).length&&!Object.keys(l).length&&!Object.keys(r).length)return;
+ merged.linkedGroupCounts??={};
+ for(const pk of new Set([...Object.keys(b),...Object.keys(l),...Object.keys(r)])){
+  const out=merged.linkedGroupCounts[pk]??={};
+  for(const k of new Set([...Object.keys(b[pk]||{}),...Object.keys(l[pk]||{}),...Object.keys(r[pk]||{})])){
+   const bv=b[pk]?.[k],lv=l[pk]?.[k],rv=r[pk]?.[k];let picked;
+   if(jsonSame(lv,bv))picked=rv;else if(jsonSame(rv,bv))picked=lv;
+   else if(!lv||!rv)picked=lv||rv;
+   else if(Boolean(lv.initialized)!==Boolean(rv.initialized))picked=lv.initialized?rv:lv;
+   else {const lt=Date.parse(lv.updatedAt)||0,rt=Date.parse(rv.updatedAt)||0;picked=lt>rt?lv:rv;}
+   if(picked)out[k]=cloneJSON(picked);else delete out[k];
+  }
+ }
+}
+function linkedReconcileSnapshot(state){const original=db;try{db=state;return linkedSyncReconcile();}finally{db=original;}}
+function linkedSyncRefresh(){try{if(document.getElementById('groupStudyList')&&!document.getElementById('groupStudyEditKey')?.value)window.renderGroupStudyProfiles?.();window.refreshCuratorLinkedCounts?.();document.dispatchEvent(new Event('linked-count-refresh'));}catch(e){console.warn('Guruh davri yangilanishi',e);}}
+
+linkedSyncReconcile();linkedSyncReset();
+
 let cloudSaveTimer=null;
 let cloudSaveInFlight=false;
 let cloudSaveQueued=false;
+let cloudRemotePending=0,cloudRemoteReading=false,cloudRetryCount=0,cloudDirty=false,cloudUserInteracted=false,cloudStatusValue='',cloudStatusKind='warn';
+let cloudUnsubscribe=null;
+for(const type of ['pointerdown','keydown'])document.addEventListener(type,e=>{if(e.isTrusted)cloudUserInteracted=true;},true);
+const CLOUD_PENDING_KEY='dispatchPendingSaveV1';
+function cloudJournal(){try{const raw=localStorage.getItem(CLOUD_PENDING_KEY);const j=raw?JSON.parse(raw):null;return j&&j.base&&j.local&&typeof j.base==='object'&&typeof j.local==='object'?j:null;}catch(e){return null;}}
+function cloudWriteJournal(base=lastCloudState){if(!base)return false;try{localStorage.setItem(CLOUD_PENDING_KEY,JSON.stringify({base,local:db}));return true;}catch(e){console.warn('Sinxronlash zaxirasi saqlanmadi',e);return false;}}
+function cloudClearJournal(){try{localStorage.removeItem(CLOUD_PENDING_KEY);}catch(e){}}
+function cloudStatus(text,kind='warn'){cloudStatusValue=text;cloudStatusKind=kind;const el=document.getElementById('cloudReliabilityStatus');if(!el)return;el.textContent=text;el.hidden=!text;el.dataset.kind=kind;}
+function cloudQueueSave(){cloudDirty=true;localDirtyBeforeCloudReady=true;cloudRetryCount=0;const journalOK=cloudWriteJournal(lastCloudState||startupLocalDBSnapshot);cloudStatus(!cloudReady?'Serverga ulanish yo‘q. O‘zgarishlar tasdiqlanmagan; qayta ulanish uchun bosing.':journalOK?'Serverga saqlanmoqda…':'Server tasdig‘i kutilmoqda; sahifani yopmang.',!cloudReady?'error':'warn');if(!cloudReady)return false;clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(flushCloudSave,180);return true;}
+async function cloudDrainRemote(){if(!cloudReady||cloudDirty||cloudSaveInFlight||cloudSaveTimer||cloudRemoteReading||cloudRemotePending<=cloudRevision)return;cloudRemoteReading=true;let progressed=false;try{const remote=await readChunkedCloudState();if(remote&&remote.revision>cloudRevision&&!cloudDirty&&!cloudSaveInFlight&&!cloudSaveTimer){await applyRemoteCloudState(remote);progressed=true;}if(remote&&cloudRemotePending<=remote.revision&&remote.revision<=cloudRevision)cloudRemotePending=0;if(!cloudDirty)cloudStatus('');}catch(e){console.error('Firebase yangilanishini olish',e);cloudStatus('Server yangilanishi olinmadi. Internetni tekshiring.','error');}finally{cloudRemoteReading=false;if(progressed&&cloudRemotePending>cloudRevision)queueMicrotask(cloudDrainRemote);}}
+
 
 function splitCloudJSON(value,limit=120000){
   const s=JSON.stringify(value);
@@ -8831,20 +9083,20 @@ function splitCloudJSON(value,limit=120000){
 }
 
 async function readChunkedCloudState(){
-  const metaSnap=await chunkMetaDoc.get();
-  if(!metaSnap.exists)return null;
-  const meta=metaSnap.data()||{};
-  const revision=Number(meta.revision||0);
-  const token=String(meta.token||"");
-  const count=Number(meta.count||0);
-  if(!revision||!token||!count)return null;
-
-  const snaps=await Promise.all(
-    Array.from({length:count},(_,i)=>chunkCollection.doc(`${token}_${i}`).get())
-  );
-  if(snaps.some(s=>!s.exists))throw new Error("Cloud bo‘laklari to‘liq emas.");
-  const json=snaps.map(s=>String(s.data()?.data||"")).join("");
-  return {db:JSON.parse(json),revision,token};
+  for(let attempt=0;attempt<4;attempt++){
+    const metaSnap=await chunkMetaDoc.get({source:'server'});
+    if(!metaSnap.exists)return null;
+    const meta=metaSnap.data()||{},revision=Number(meta.revision),token=String(meta.token||''),count=Number(meta.count);
+    if(!Number.isSafeInteger(revision)||revision<1||!/^r\d+_[a-zA-Z0-9_]+$/.test(token)||!Number.isSafeInteger(count)||count<1||count>10000)throw Error('Firebase meta ma’lumoti noto‘g‘ri.');
+    const snaps=await Promise.all(Array.from({length:count},(_,i)=>chunkCollection.doc(`${token}_${i}`).get({source:'server'})));
+    const check=await chunkMetaDoc.get({source:'server'});
+    if(!check.exists||check.data()?.token!==token||Number(check.data()?.revision)!==revision)continue;
+    if(snaps.some(x=>!x.exists||typeof x.data()?.data!=='string'))throw Error('Firebase bo‘laklari to‘liq emas.');
+    const data=JSON.parse(snaps.map(x=>x.data().data).join(''));
+    if(!data||typeof data!=='object'||Array.isArray(data)||!Array.isArray(data.teachers)||!Array.isArray(data.rooms))throw Error('Firebase baza tuzilmasi noto‘g‘ri.');
+    return {db:data,revision,token};
+  }
+  throw Error('Firebase ma’lumoti o‘qish paytida o‘zgarmoqda. Qayta urinib ko‘ring.');
 }
 
 async function writeChunkedCloudState(snapshot,expectedRevision){
@@ -8894,7 +9146,7 @@ async function applyRemoteCloudState(remote){
     sessionUser=null;
   }
 
-  db=remote.db;
+  db=cloneJSON(remote.db);
   const dcRemoteNeededRepair=applySurveyDeletionMarkers(db);
   if(dcRemoteNeededRepair)window.__dcCloudNeedsDeleteRepair=true;
   cloudRevision=Number(remote.revision||cloudRevision||0);
@@ -8919,11 +9171,13 @@ async function applyRemoteCloudState(remote){
   if(typeof ensureUsers==="function")ensureUsers();
   // Firestore'dan kelgan foydalanuvchilarni tez-login keshiga darhol o'tkazamiz.
   try{setFastLoginUsers(db.users||[])}catch(e){}
-  try{syncFastLoginUsers(true)}catch(e){}
   if(typeof ensureDepartmentWorkspaces==="function")ensureDepartmentWorkspaces();
   if(typeof purgeDeletedLessonMirrors==="function")purgeDeletedLessonMirrors();
 
+  linkedSyncReconcile();
+  linkedSyncReset();
   persistLocalDB();
+  queueMicrotask(linkedSyncRefresh);
   if(dcRemoteNeededRepair && cloudReady){
     window.__dcCloudNeedsDeleteRepair=false;
     save();
@@ -8931,6 +9185,7 @@ async function applyRemoteCloudState(remote){
   if(typeof window.refreshIntegratedTestCloudCache==='function')window.refreshIntegratedTestCloudCache();
 
   if(typeof renderAll==="function")renderAll();
+  if(typeof window.renderGroupStudyProfiles==="function"&&!document.getElementById("groupStudyEditKey")?.value)window.renderGroupStudyProfiles();
   if(typeof renderManagers==="function")renderManagers();
   if(typeof refreshManagerDepartments==="function")refreshManagerDepartments();
   if(typeof refreshExTeachers==="function")refreshExTeachers();
@@ -8945,248 +9200,97 @@ async function applyRemoteCloudState(remote){
 
 function flushCloudSave(){
   cloudSaveTimer=null;
-  if(!cloudSyncEnabled || !cloudReady)return;
-  if(cloudSaveInFlight){
-    cloudSaveQueued=true;
-    return;
-  }
-
-  cloudSaveInFlight=true;
-  suppressRemoteSnapshot=true;
-  lastCloudSaveError=null;
-  const snapshot=cloneJSON(db);
-  const baseSnapshot=cloneJSON(lastCloudState||{});
-
+  if(!cloudSyncEnabled||!cloudReady)return;
+  if(cloudSaveInFlight){cloudSaveQueued=true;return;}
+  cloudSaveInFlight=true;cloudDirty=true;suppressRemoteSnapshot=true;lastCloudSaveError=null;
+  const snapshot=cloneJSON(db),base=cloneJSON(lastCloudState||{});
+  cloudWriteJournal(base);
   const tryWrite=async()=>{
-    try{
-      await writeChunkedCloudState(snapshot,cloudRevision);
-      lastCloudState=cloneJSON(snapshot);
-      // Foydalanuvchi loginlari alohida kichik hujjatda ham yangilanadi.
-      try{syncFastLoginUsers()}catch(e){}
-    }catch(err){
-      if(err?.code==="CLOUD_CONFLICT"||String(err?.message)==="CLOUD_CONFLICT"){
-        const remote=await readChunkedCloudState();
-        if(!remote)throw err;
-        const merged=mergeCloudStates(baseSnapshot,snapshot,remote.db);
-        cloudRevision=Number(remote.revision||cloudRevision||0);
-        await writeChunkedCloudState(merged,cloudRevision);
-        lastCloudState=cloneJSON(merged);
-        const newerLocal=cloneJSON(db);
-        db=mergeCloudStates(snapshot,newerLocal,merged);
-        if(!jsonSame(db,merged))cloudSaveQueued=true;
-        persistLocalDB();
-        if(typeof renderAll==="function")renderAll();
-        if(typeof window.refreshSimpleInfoRegistryFromCloud==="function")window.refreshSimpleInfoRegistryFromCloud();
-      }else{
-        throw err;
-      }
+    let expected=cloudRevision,proposal=snapshot;
+    for(let attempt=0;attempt<5;attempt++){
+      try{await writeChunkedCloudState(proposal,expected);return proposal;}
+      catch(err){if(err?.code!=='CLOUD_CONFLICT'&&err?.message!=='CLOUD_CONFLICT')throw err;if(attempt===4)throw err;const remote=await readChunkedCloudState();if(!remote)throw err;expected=remote.revision;proposal=mergeCloudStates(base,snapshot,remote.db);linkedReconcileSnapshot(proposal);}
     }
   };
-
-  tryWrite().then(()=>{
-    lastCloudSaveOkAt=Date.now();
-    lastCloudSaveError=null;
-    const msg=pendingCloudSuccessMessage;
-    pendingCloudSuccessMessage="";
-    // Texnik Cloud/Firestore xabarlari UI da ko‘rsatilmaydi.
-    // Faqat foydalanuvchining oddiy muvaffaqiyat xabari bo‘lsa chiqariladi.
-    if(msg && typeof showAlert==="function") showAlert(msg,"ok",true);
-  }).catch(err=>{
-    lastCloudSaveError=err;
-    pendingCloudSuccessMessage="";
-    console.error("Firestore saqlash xatosi:",err);
-    // Texnik nomlarni ko‘rsatmasdan oddiy xato xabari.
-    if(typeof showAlert==="function") showAlert("Saqlanmadi. Internet aloqasini tekshirib, qayta urinib ko‘ring.","error",true);
-  }).finally(()=>{
-    cloudSaveInFlight=false;
-    suppressRemoteSnapshot=false;
-    if(cloudSaveQueued){
-      cloudSaveQueued=false;
-      cloudSaveTimer=setTimeout(flushCloudSave,250);
+  let ok=false;
+  tryWrite().then(committed=>{
+    const local=cloneJSON(db);lastCloudState=cloneJSON(committed);
+    if(!jsonSame(committed,snapshot)){
+      db=mergeCloudStates(snapshot,local,committed);linkedSyncReconcile();linkedSyncReset();persistLocalDB();queueMicrotask(linkedSyncRefresh);
+      if(typeof renderAll==='function')renderAll();
+      if(typeof window.refreshSimpleInfoRegistryFromCloud==='function')window.refreshSimpleInfoRegistryFromCloud();
     }
+    if(!jsonSame(local,snapshot)||cloudSaveQueued||cloudSaveTimer){cloudSaveQueued=true;cloudWriteJournal(lastCloudState);}
+    else {cloudDirty=false;localDirtyBeforeCloudReady=false;cloudClearJournal();}
+    // The auth mirror is still legacy; write only after a confirmed main commit.
+    syncFastLoginUsers(true).catch(e=>console.warn(e));
+    ok=true;cloudRetryCount=0;lastCloudSaveOkAt=Date.now();lastCloudSaveError=null;
+    if(!cloudSaveQueued){const msg=pendingCloudSuccessMessage;pendingCloudSuccessMessage='';cloudStatus('');if(msg&&typeof showAlert==='function')showAlert(msg,'ok',true);}
+  }).catch(err=>{
+    lastCloudSaveError=err;cloudDirty=true;cloudWriteJournal(base);cloudStatus('Serverga saqlanmadi. Qayta urinish uchun bosing.','error');console.error('Firestore saqlash xatosi:',err);
+    if(typeof showAlert==='function')showAlert('Serverga saqlanmadi. O‘zgarishlar tasdiqlanmagan; sahifani yopmang.','error',true);
+  }).finally(()=>{
+    cloudSaveInFlight=false;suppressRemoteSnapshot=false;
+    if(ok&&cloudSaveQueued){cloudSaveQueued=false;clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(flushCloudSave,180);}
+    else if(!ok&&cloudRetryCount<3){cloudSaveQueued=false;clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(flushCloudSave,1000*2**cloudRetryCount++);}
+    else if(ok){cloudSaveQueued=false;cloudDrainRemote();}
   });
 }
 
 function save(){
-  if(typeof captureActiveSemesterSchedules==="function") captureActiveSemesterSchedules();
   if(typeof mergeDeletedLessonsFromLocal==="function") mergeDeletedLessonsFromLocal();
   if(typeof purgeDeletedLessonMirrors==="function") purgeDeletedLessonMirrors();
   if(typeof window.syncActiveDepartmentWorkspace==="function") window.syncActiveDepartmentWorkspace();
+  const linkedChanged=linkedSyncApply();
+  if(typeof captureActiveSemesterSchedules==="function") captureActiveSemesterSchedules();
 
   // localStorage faqat qurilmadagi zaxira. Asosiy baza — Firestore.
   persistLocalDB();
+  if(linkedChanged)queueMicrotask(linkedSyncRefresh);
 
   if(!cloudSyncEnabled)return false;
-  if(!cloudReady){
-    // Dastur ishga tushayotganda avtomatik save() cloud bazani bosib yubormasligi kerak.
-    if(!cloudBootstrapInProgress) localDirtyBeforeCloudReady=true;
-    return false;
-  }
-
-  clearTimeout(cloudSaveTimer);
-  cloudSaveTimer=setTimeout(flushCloudSave,180);
-  return true;
+  // Startup normalization is not a user edit and cannot overwrite Firestore.
+  if(!cloudReady&&cloudBootstrapInProgress&&!cloudUserInteracted)return false;
+  return cloudQueueSave();
 }
 
 async function initCloudSync(){
   if(cloudInitStarted)return;
-  cloudInitStarted=true;
-
+  cloudInitStarted=true;cloudBootstrapInProgress=true;
   try{
-    let remote=null;
-    try{
-      remote=await readChunkedCloudState();
-    }catch(err){
-      console.warn("Bo‘laklangan bazani o‘qish:",err);
+    let remote=await readChunkedCloudState();
+    let pending=cloudJournal();
+    if(cloudDirty&&!pending)pending={base:lastCloudState||startupLocalDBSnapshot,local:cloneJSON(db)};
+    if(!remote){
+      const legacy=await dispatchDoc.get({source:'server'});
+      if(legacy.exists&&legacy.data()?.db){const data=legacy.data().db;if(!Array.isArray(data.teachers)||!Array.isArray(data.rooms))throw Error('Eski baza tuzilmasi noto‘g‘ri.');await writeChunkedCloudState(data,0);remote={db:data,revision:cloudRevision};}
+      else {const data=cloneJSON(db);await writeChunkedCloudState(data,0);remote={db:data,revision:cloudRevision};}
     }
-
-    if(remote){
-      // BIR MARTALIK BIRLASHTIRISH:
-      // Ilgari turli qurilmalarda localStorage ichida qolib ketgan ma’lumotlarni
-      // yo‘qotmasdan, shu qurilma birinchi marta yangi versiyani ochganda cloud bilan
-      // birlashtiramiz. Shundan keyin Firestore yagona asosiy manba bo‘ladi.
-      let migrationDone=false;
-      try{migrationDone=localStorage.getItem(CLOUD_UNIFIED_MIGRATION_KEY)==="1"}catch(e){}
-
-      if(!migrationDone){
-        const localSnapshot=cloneJSON(startupLocalDBSnapshot||{});
-        const hasUsefulLocalData=
-          (Array.isArray(localSnapshot?.teachers)&&localSnapshot.teachers.length>0) ||
-          (Array.isArray(localSnapshot?.rooms)&&localSnapshot.rooms.length>0) ||
-          (Array.isArray(localSnapshot?.simpleTeacherInfoRegistry?.records)&&localSnapshot.simpleTeacherInfoRegistry.records.length>0) ||
-          (Array.isArray(localSnapshot?.simpleTeacherInfoRegistry?.types)&&localSnapshot.simpleTeacherInfoRegistry.types.length>0);
-
-        if(hasUsefulLocalData){
-          // base={} bo‘lganda mavjud cloud + shu qurilmadagi eski lokal yozuvlar union qilinadi.
-          // ID bir xil bo‘lgan obyektlarda lokal maydonlar saqlanadi, clouddagi boshqa yozuvlar yo‘qolmaydi.
-          const merged=mergeCloudStates({},localSnapshot,remote.db);
-          // Sessiya va qurilmaga xos maydonlar cloudga majburan ko‘chirilmaydi.
-          delete merged.currentUser;
-
-          if(!jsonSame(merged,remote.db)){
-            cloudRevision=Number(remote.revision||0);
-            try{
-              await writeChunkedCloudState(merged,cloudRevision);
-              remote={db:merged,revision:cloudRevision,token:null};
-            }catch(err){
-              if(err?.code==="CLOUD_CONFLICT"||String(err?.message)==="CLOUD_CONFLICT"){
-                const newest=await readChunkedCloudState();
-                if(newest){
-                  const remerged=mergeCloudStates({},localSnapshot,newest.db);
-                  delete remerged.currentUser;
-                  cloudRevision=Number(newest.revision||0);
-                  await writeChunkedCloudState(remerged,cloudRevision);
-                  remote={db:remerged,revision:cloudRevision,token:null};
-                }else throw err;
-              }else throw err;
-            }
-          }
-        }
-        try{localStorage.setItem(CLOUD_UNIFIED_MIGRATION_KEY,"1")}catch(e){}
-      }
-
-      // Migratsiyadan keyin startup paytida har doim Firestore holati qabul qilinadi.
-      await applyRemoteCloudState(remote);
-    }else{
-      // Eski appData/main mavjud bo‘lsa bir marta migratsiya qilinadi.
-      const legacy=await dispatchDoc.get();
-
-      if(legacy.exists && legacy.data()?.db){
-        if(!localDirtyBeforeCloudReady){
-          db=legacy.data().db;
-
-          if(typeof ensureSemesterSchedules==="function")ensureSemesterSchedules();
-          if(typeof applySemesterSchedules==="function")applySemesterSchedules();
-
-          if(typeof persistLocalDB==="function")persistLocalDB();
-          else localStorage.setItem("dispatchDB",JSON.stringify(db));
-        }
-      }
-
-      await writeChunkedCloudState(JSON.parse(JSON.stringify(db)),0);
-
-      if(typeof cloneJSON==="function") lastCloudState=cloneJSON(db);
-    }
-
-    cloudReady=true;
-    cloudBootstrapInProgress=false;
-    if(window.__dcCloudNeedsDeleteRepair){
-      window.__dcCloudNeedsDeleteRepair=false;
-      save(); // Firestore'ga o‘chirilgan so‘rovlarni ham qayta yozish.
-    }
-    // Birinchi ishga tushishda ham login hujjatini tayyorlab qo'yamiz. Await qilinmaydi.
-    try{syncFastLoginUsers(true)}catch(e){}
-    localDirtyBeforeCloudReady=false;
-
-    chunkMetaDoc.onSnapshot(async s=>{
-      if(!s.exists || suppressRemoteSnapshot || cloudSaveInFlight || cloudSaveQueued || cloudSaveTimer)return;
-
-      const rev=Number(s.data()?.revision||0);
-      if(!rev || rev<=cloudRevision)return;
-
-      try{
-        const latest=await readChunkedCloudState();
-        if(latest && Number(latest.revision)>cloudRevision){
-          await applyRemoteCloudState(latest);
-        }
-      }catch(err){
-        console.error("Firestore yangilanishini o‘qish xatosi:",err);
-      }
-    },err=>{
-      console.error("Firestore kuzatuv xatosi:",err);
-    });
-
-    if(typeof renderAll==="function")renderAll();
-    if(typeof updateCurrentUserBadge==="function")updateCurrentUserBadge();
-
-    console.info("Firestore bilan ulanish muvaffaqiyatli.");
-
+    // No blind merge of stale, unversioned local copies into a populated server.
+    // Save the old device copy separately, if this is its first migration.
+    if(!pending){try{if(localStorage.getItem(CLOUD_UNIFIED_MIGRATION_KEY)!=='1'){
+      const local=startupLocalDBSnapshot;
+      if((local.teachers?.length||local.rooms?.length||local.curatorStudents?.length)&&!jsonSame(local,remote.db))localStorage.setItem('dispatchPreMigrationBackupV1',JSON.stringify(local));
+      localStorage.setItem(CLOUD_UNIFIED_MIGRATION_KEY,'1');
+    }}catch(e){throw Error('Eski lokal nusxani zaxiralab bo‘lmadi. Server bazasi o‘zgartirilmadi.');}}
+    const base=cloneJSON(remote.db);
+    if(pending){remote={...remote,db:mergeCloudStates(pending.base,pending.local,remote.db)};linkedReconcileSnapshot(remote.db);}
+    await applyRemoteCloudState(remote);
+    lastCloudState=base;
+    cloudReady=true;cloudBootstrapInProgress=false;localDirtyBeforeCloudReady=false;
+    if(pending||window.__dcCloudNeedsDeleteRepair){window.__dcCloudNeedsDeleteRepair=false;save();}
+    else {cloudStatus('');cloudDirty=false;}
+    if(cloudUnsubscribe)cloudUnsubscribe();
+    cloudUnsubscribe=chunkMetaDoc.onSnapshot({includeMetadataChanges:true},s=>{
+      if(!s.exists||s.metadata?.fromCache)return;
+      const rev=Number(s.data()?.revision||0);if(rev>cloudRevision){cloudRemotePending=Math.max(cloudRemotePending,rev);cloudDrainRemote();}
+    },err=>{console.error('Firestore kuzatuv xatosi:',err);cloudStatus('Server kuzatuvi uzildi. Qayta ulanish uchun bosing.','error');cloudUnsubscribe=null;});
+    if(typeof renderAll==='function')renderAll();if(typeof updateCurrentUserBadge==='function')updateCurrentUserBadge();
   }catch(err){
-    console.error("Firebase ulanish xatosi:",err);
-
-    // Yangi chunk kolleksiyasiga Rules ruxsat bermagan holatda eski umumiy
-    // appData/main hujjatidan fallback sifatida foydalanamiz. Bu ham barcha
-    // qurilmalar uchun bitta Firestore manbasi bo‘lib qoladi.
-    try{
-      const legacy=await dispatchDoc.get();
-      if(legacy.exists && legacy.data()?.db){
-        db=legacy.data().db;
-        if(typeof ensureSemesterSchedules==="function")ensureSemesterSchedules();
-        if(typeof applySemesterSchedules==="function")applySemesterSchedules();
-        if(typeof persistLocalDB==="function")persistLocalDB();
-        else localStorage.setItem("dispatchDB",JSON.stringify(db));
-
-        cloudReady=false;
-        cloudBootstrapInProgress=false;
-        localDirtyBeforeCloudReady=false;
-
-        // Legacy faqat tiklash uchun o‘qildi. Yangi snapshot lokal o‘zgarishlarni bosmaydi.
-
-        if(typeof renderAll==="function")renderAll();
-        if(typeof updateCurrentUserBadge==="function")updateCurrentUserBadge();
-        if(typeof showAlert==="function"){
-          showAlert(
-            "Eski zaxira ma’lumotlari yuklandi, lekin Firebase sinxronlash ishlamayapti. O‘zgarishlar serverga saqlanmaydi. Administrator appDataChunks ulanishi va xavfsizlik qoidalarini tekshirishi kerak.",
-            "warn"
-          );
-        }
-        return;
-      }
-    }catch(fallbackErr){
-      console.error("Firebase fallback ulanish xatosi:",fallbackErr);
-    }
-
-    cloudReady=false;
-    cloudBootstrapInProgress=false;
-
-    const code=String(err?.code||"noma'lum");
-    const msg=String(err?.message||err||"noma'lum xato");
-    if(typeof showAlert==="function"){
-      showAlert(
-        "Firebase bilan ulanish amalga oshmadi. Xato kodi: "+code+". "+msg+". Firestore Rules va internet ulanishini tekshiring.",
-        "warn"
-      );
-    }
+    cloudReady=false;cloudBootstrapInProgress=false;cloudInitStarted=false;
+    console.error('Firebase ulanish xatosi:',err);
+    cloudStatus('Firebase ulanmagan. Qayta ulanish uchun bosing.','error');
+    if(typeof showAlert==='function')showAlert('Firebase ulanmagan: '+String(err?.code||err?.message||err)+'. Lokal nusxa saqlandi; serverga yozilmadi.','warn',true);
   }
 }
 
@@ -9712,7 +9816,7 @@ function lessonActiveOnWeekNumber(l,weekNo){
 
 function lessonGroupList(l){
  const out=[String(l?.group||"").trim(),...((Array.isArray(l?.additionalGroups)?l.additionalGroups:[]).map(x=>String(x||"").trim()))].filter(Boolean);
- const seen=new Set();return out.filter(g=>{const k=g.toLowerCase();if(seen.has(k))return false;seen.add(k);return true});
+ const seen=new Set();return out.map(g=>{const p=typeof window.getGroupStudyProfile==='function'?window.getGroupStudyProfile(g):null;return p?.groupShortName||p?.group||g;}).filter(g=>{const k=linkedGroupKey(g);if(seen.has(k))return false;seen.add(k);return true});
 }
 function lessonGroupLabel(l){return lessonGroupList(l).join(' + ')}
 
@@ -9832,7 +9936,7 @@ function updateWeekUI(){
 $("suratBtn").onclick=()=>{if(window.setManualWeekTypeForSession)window.setManualWeekTypeForSession("surat");else{currentWeek="surat";updateWeekUI();renderAll()}}
 $("maxrajBtn").onclick=()=>{if(window.setManualWeekTypeForSession)window.setManualWeekTypeForSession("maxraj");else{currentWeek="maxraj";updateWeekUI();renderAll()}}
 
-function matches(t){const q=$("search").value.trim().toLowerCase(),st=getStatus(t),sf=$("statusFilter").value,rf=$("roomFilter").value,gf=$("groupFilter").value,subf=$("subjectFilter").value;const text=[t.name,t.shortName,t.position,t.degree,...t.schedule.flatMap(l=>[l.subject,l.group,l.room,l.type,l.day,l.weekType])].join(" ").toLowerCase();if(q&&!text.includes(q))return false;if(sf!=="all"&&st.key!==sf)return false;if(rf&&!t.schedule.some(l=>l.room===rf))return false;if(gf&&!t.schedule.some(l=>lessonGroupList(l).includes(gf)))return false;if(subf&&!t.schedule.some(l=>l.subject===subf))return false;return true}
+function matches(t){const q=$("search").value.trim().toLowerCase(),st=getStatus(t),sf=$("statusFilter").value,rf=$("roomFilter").value,gf=$("groupFilter").value,subf=$("subjectFilter").value;const text=[t.name,t.shortName,t.position,t.degree,...t.schedule.flatMap(l=>[l.subject,l.group,l.room,l.type,l.day,l.weekType])].join(" ").toLowerCase();if(q&&!text.includes(q))return false;if(sf!=="all"&&st.key!==sf)return false;if(rf&&!t.schedule.some(l=>l.room===rf))return false;if(gf&&!t.schedule.some(l=>lessonGroupList(l).some(g=>linkedGroupKey(g)===linkedGroupKey(gf))))return false;if(subf&&!t.schedule.some(l=>l.subject===subf))return false;return true}
 
 function teacherShortNameFromFull(fullName){
   const raw=String(fullName||"").trim().replace(/\s+/g," ");
@@ -9930,7 +10034,7 @@ function renderTeachers(){
 }
 function renderToday(){if(!$("todayList"))return;const list=[];scopedTeachers().forEach(t=>todayLessonsFor(t).forEach(l=>list.push({...l,teacher:t})));list.sort((a,b)=>a.pair-b.pair);$("todayList").innerHTML=list.length?list.map(x=>`<div class="today-item" onclick="openTeacher(${x.teacher.id})"><strong>${x.pair}-juftlik · ${x.start}–${x.end} · ${esc(scheduleTeacherName(x.teacher))}</strong><br>${esc(x.subject)} · ${esc(x.group)} · ${roomDisplay(x.room,x.roomBuilding,x.roomId)} · ${esc(x.type)} · ${x.weekType==="doim"?"Doimiy":x.weekType}</div>`).join(""):`<div class="empty">Bugun joriy hafta bo‘yicha tasdiqlangan dars yo‘q.</div>`}
 function renderStats(){const ts=scopedTeachers(),inc=ts.filter(t=>getStatus(t).key==="inclass").length;$("totalTeachers").textContent=ts.length;$("inClassCount").textContent=inc;$("todayLessonsCount").textContent=ts.reduce((n,t)=>n+todayLessonsFor(t).length,0)}
-function populateFilters(){const rooms=new Set(),groups=new Set(),subs=new Set();scopedTeachers().forEach(t=>t.schedule.forEach(l=>{rooms.add(l.room);lessonGroupList(l).forEach(g=>groups.add(g));subs.add(l.subject)}));$("roomFilter").innerHTML='<option value="">Barcha xonalar</option>'+[...rooms].sort().map(x=>`<option>${esc(x)}</option>`).join("");$("groupFilter").innerHTML='<option value="">Barcha guruhlar</option>'+[...groups].sort().map(x=>`<option>${esc(x)}</option>`).join("");$("subjectFilter").innerHTML='<option value="">Barcha fanlar</option>'+[...subs].sort().map(x=>`<option>${esc(x)}</option>`).join("")}
+function populateFilters(){const rooms=new Set(),groups=new Set(linkedGroupNames()),subs=new Set();scopedTeachers().forEach(t=>t.schedule.forEach(l=>{rooms.add(l.room);subs.add(l.subject)}));$("roomFilter").innerHTML='<option value="">Barcha xonalar</option>'+[...rooms].sort().map(x=>`<option>${esc(x)}</option>`).join("");$("groupFilter").innerHTML='<option value="">Barcha guruhlar</option>'+[...groups].sort().map(x=>`<option>${esc(x)}</option>`).join("");$("subjectFilter").innerHTML='<option value="">Barcha fanlar</option>'+[...subs].sort().map(x=>`<option>${esc(x)}</option>`).join("")}
 
 function openTeacher(id){
   const t=teacherById(id);if(!t)return;
@@ -10443,7 +10547,7 @@ $("saveLessonBtn").onclick=()=>{const teacherId=$("lTeacher").value, p=pairTimes
  forgetDeletedLesson({...candidate,id:persistedEditId},effectiveNewTeacher,selectedRoom);
  newT.schedule.push({...candidate,id:persistedEditId});
  addHistory("Dars tahrirlandi",`${scheduleTeacherName(newT)} · ${candidate.subject} · ${candidate.day} ${candidate.pair}-juftlik`);
-}else{const t=teacherById(teacherId);const newLesson={...candidate,id:Number(candidate.id)};const effectiveNewTeacher=teacherById(newLesson.substituteTeacherId)||t;forgetDeletedLesson(newLesson,effectiveNewTeacher,selectedRoom);t.schedule.push(newLesson);addHistory("Dars qo‘shildi",`${scheduleTeacherName(t)} · ${candidate.subject} · ${candidate.day} ${candidate.pair}-juftlik`)}save();clearLessonForm();renderAll();showAlert("Dars saqlandi.","ok")}
+}else{const t=teacherById(teacherId);const newLesson={...candidate,id:Number(candidate.id)};const effectiveNewTeacher=teacherById(newLesson.substituteTeacherId)||t;forgetDeletedLesson(newLesson,effectiveNewTeacher,selectedRoom);t.schedule.push(newLesson);addHistory("Dars qo‘shildi",`${scheduleTeacherName(t)} · ${candidate.subject} · ${candidate.day} ${candidate.pair}-juftlik`)}if(!candidate.additionalGroups.length)linkedSyncExplicitCount(candidate.group,candidate.groupSize,"Dars jadvali");save();clearLessonForm();renderAll();showAlert("Dars saqlandi.","ok")}
 function editLesson(tid,lid){
  const t=teacherById(tid),l=t?.schedule.find(x=>String(x.id)===String(lid));if(!l)return;
  const lr=roomById(l.roomId)||db.rooms.find(r=>normalizePhysicalRoom(r.name)===normalizePhysicalRoom(l.room)&&normalizeBuilding(r.building)===normalizeBuilding(l.roomBuilding))||roomByName(l.room);
@@ -11303,43 +11407,10 @@ $("excelImportFile").onchange=e=>{
             return;
           }
 
-          let t=findExcelTeacherByName(teacherName);
-          if(!t){
-            t={
-              id:Date.now()+Math.random(),
-              name:teacherName,
-              degree:String(excelValue(r,["Ilmiy darajasi","Ilmiy daraja","Degree"])||""),
-              position:String(excelValue(r,["Lavozimi","Lavozim","Position"])||"O‘qituvchi"),
-              department:(db.currentUser?.role==="mudiri"&&db.currentUser?.department)
-                ?db.currentUser.department
-                :"Ekologiya, irrigatsiya va gidrotexnika",
-              phone:String(excelValue(r,["Telefon","Phone"])||""),
-              image:"",
-              availability:"available",
-              availabilityNote:"",
-              schedule:[]
-            };
-            db.teachers.push(t);
-            createdTeachers++;
-          }
-
-          let room=db.rooms.find(rr=>
-            normalizePhysicalRoom(rr.name)===normalizePhysicalRoom(parsedRoom.name) &&
-            (!parsedRoom.building || normalizeBuilding(rr.building)===normalizeBuilding(parsedRoom.building))
-          );
-
-          if(!room){
-            room={
-              id:Date.now()+Math.random(),
-              name:parsedRoom.name,
-              capacity:Number(excelValue(r,["Xona sig‘imi","Sig‘im","Sig'imi","Capacity"])||excelValue(r,["Talabalar soni","Guruh soni"])||30),
-              type:String(excelValue(r,["Xona turi","Auditoriya turi"])||"Oddiy auditoriya"),
-              building:parsedRoom.building||"1-bino"
-            };
-            db.rooms.push(room);
-            createdRooms++;
-          }
-
+          const t=findExcelTeacherByName(teacherName);
+          if(!t){skipped++;skippedReasons.push(`${sheetName}, ${rowIndex+2}-qator: O‘qituvchi bazada topilmadi: ${teacherName}`);return;}
+          const room=masterRoom(parsedRoom.name,parsedRoom.building);
+          if(!room){skipped++;skippedReasons.push(`${sheetName}, ${rowIndex+2}-qator: Xona bazada topilmadi yoki bino noaniq: ${parsedRoom.name}`);return;}
           const pt=pairTimes[pairNum]||pairTimes[1];
           const statusInfo=normalizeExcelStatus(excelValue(r,["Status","Holati","Holat"]));
           const weekType=normalizeExcelWeek(excelValue(r,["Hafta","Hafta turi","Week"]));
@@ -11602,6 +11673,7 @@ renderAdvanced();
     db.rooms=Array.isArray(ws.rooms)?ws.rooms:[];
     db.history=Array.isArray(ws.history)?ws.history:[];
     db.dayExceptions=Array.isArray(ws.dayExceptions)?ws.dayExceptions:[];
+    if(typeof linkedSyncReconcile==="function"){linkedSyncReconcile();linkedSyncReset();}
   }
 
   function syncActiveDepartmentWorkspace(){
@@ -11706,13 +11778,14 @@ renderAdvanced();
       const password=g('managerPassword').value;
       const department=g('managerDepartment').value;
       if(!name||!username||!password||!department){showAlert('Barcha maydonlarni to‘ldiring.','error');return;}
+      const linked=masterManagerTeachers(department).filter(t=>linkedGroupKey(t.name)===linkedGroupKey(name));if(linked.length!==1){showAlert('Kafedra mudirini mavjud o‘qituvchilar ro‘yxatidan aniq tanlang.','error');return;}const teacherId=String(linked[0].id);
       const dup=(db.users||[]).find(u=>u.username.toLowerCase()===username.toLowerCase()&&String(u.id)!==String(id));
       if(dup){showAlert('Bu login band. Boshqa login kiriting.','error');return;}
       if(id){
         const u=db.users.find(x=>String(x.id)===String(id));
-        Object.assign(u,{name,username,password,department,role:'mudiri'});
+        Object.assign(u,{name,username,password,department,teacherId,role:'mudiri'});
       }else{
-        db.users.push({id:Date.now(),name,username,password,department,role:'mudiri'});
+        db.users.push({id:Date.now(),name,username,password,department,teacherId,role:'mudiri'});
       }
       ensureDepartmentWorkspace(department);
       try{setFastLoginUsers(db.users||[]);syncFastLoginUsers(true)}catch(e){}
@@ -12194,26 +12267,7 @@ renderAdvanced();
       return String(a.name||'').localeCompare(String(b.name||''),'uz');
     });
   }
-  function smartTimeGroups(){
-    const map=new Map();
-    const norm=v=>String(v||'').trim().replace(/\s+/g,' ').toLowerCase();
-    try{
-      scopedTeachers().forEach(t=>(t.schedule||[]).forEach(l=>{
-        lessonGroupList(l).forEach(name=>{
-          const n=String(name||'').trim();
-          if(n&&!map.has(norm(n)))map.set(norm(n),n);
-        });
-      }));
-    }catch(e){}
-    try{
-      const key=typeof getGroupStudyPeriodKey==='function'?getGroupStudyPeriodKey():`${db.settings?.academicYear||''}||${db.settings?.semester||''}`;
-      Object.values(db.groupStudyProfiles?.[key]||{}).forEach(p=>{
-        const n=String(p?.group||p?.groupShortName||'').trim();
-        if(n&&!map.has(norm(n)))map.set(norm(n),n);
-      });
-    }catch(e){}
-    return [...map.values()].sort((a,b)=>a.localeCompare(b,'uz'));
-  }
+  function smartTimeGroups(){return linkedGroupNames();}
   function smartGroupProfile(group){
     try{
       if(typeof window.getGroupStudyProfile==='function')return window.getGroupStudyProfile(group)||null;
@@ -14247,17 +14301,7 @@ renderAdvanced();
       return db.groupStudyProfiles?.[key]||{};
     }catch(e){return {}}
   }
-  function allGroups(){
-    const map=new Map();
-    try{
-      (typeof scopedTeachers==='function'?scopedTeachers():(db.teachers||[])).forEach(t=>(t.schedule||[]).forEach(l=>{
-        lessonGroupList(l).forEach(n=>{if(n&&!map.has(norm(n)))map.set(norm(n),{name:n,size:Number(l.groupSize||0)})});
-      }));
-    }catch(e){}
-    Object.values(profileBucket()).forEach(p=>{const n=String(p.group||'').trim();if(n)map.set(norm(n),{name:n,size:Number(p.groupSize||0)})});
-    try{Object.values(db.groupStudyProfiles||{}).forEach(bucket=>Object.values(bucket||{}).forEach(p=>{const n=String(p.group||'').trim();if(n&&!map.has(norm(n)))map.set(norm(n),{name:n,size:Number(p.groupSize||0)})}))}catch(e){}
-    return [...map.values()].sort((a,b)=>a.name.localeCompare(b.name,'uz'));
-  }
+  function allGroups(){return linkedGroupCatalog().groups;}
   function ensureGroupOptions(selected=''){
     const el=$id('lGroup');if(!el)return;
     const cur=selected||el.value||'';const groups=allGroups();
@@ -14284,7 +14328,7 @@ renderAdvanced();
     const edu=$id('lEducationType'),size=$id('lGroupSize'),dir=$id('lGroupDirection'),period=$id('lGroupStudyPeriod');
     if(p){
       if(edu)edu.value=p.educationType||'kunduzgi';
-      if(size)size.value=Number(p.groupSize||0)||'';
+      if(size){const count=linkedGroupCatalog().resolve(group)?.size;size.value=count>0?String(count):'';}
       if(dir)dir.value=p.direction||'';
       if(period)period.value=`${Number(p.startWeek||1)}–${Number(p.endWeek||db.settings?.semesterWeeks||16)}-hafta`;
       if($id('lStartWeek'))$id('lStartWeek').value=String(Number(p.startWeek||1));
@@ -14654,7 +14698,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
     teacher:{label:"O‘qituvchilar",headers:Object.values(teacherExcelColumns).map(([label])=>label)},
     room:{label:"Xonalar",headers:["Xona","Bino","Sig‘im","Tur"]},
     lesson:{label:"Darslar",headers:["O‘qituvchi","Fan nomi","Guruh / yo‘nalish","Qo‘shimcha guruhlar","Talabalar soni","Hafta kuni","Hafta turi","Bir kunlik sana","Ta’lim shakli","Juftlik","Vaqt","Xona","Bino","Dars turi","Almashtiruvchi o‘qituvchi","Holat","Izoh"]},
-    groupstudy:{label:"Guruhlar / Guruh davri",headers:["O‘quv yili","Semestr","Yo‘nalish kodi","Guruhning to‘liq nomi","Guruhning qisqartirilgan nomi","Ta’lim shakli","Talabalar soni","Boshlanish haftasi","Tugash haftasi","Boshlanish juftligi","Tugash juftligi","O‘qish kunlari","Ruxsat etilgan binolar","Izoh"]},
+    groupstudy:{label:"Guruhlar / Guruh davri",headers:["O‘quv yili","Semestr","Yo‘nalish kodi","Guruhning to‘liq nomi","Guruhning qisqartirilgan nomi","Ta’lim shakli","Boshlanish haftasi","Tugash haftasi","Boshlanish juftligi","Tugash juftligi","O‘qish kunlari","Ruxsat etilgan binolar","Izoh"]},
     subject:{label:"Fanlar",headers:["Fan kodi","Fan nomi","Mashg‘ulot turi","Kafedra","Izoh"]},
     workload:{label:"O‘qituvchi–fan yuklamasi",headers:["O‘qituvchi","Kafedra","Fan","Guruh","Haftalik juftlik","Mashg‘ulot turi","Izoh"]},
     building:{label:"Binolar",headers:["Bino","Izoh"]},
@@ -14708,7 +14752,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
         const parts=String(pk).split("||");year=parts[0]||"";semester=parts[1]||"";
         Object.values(bucket||{}).forEach(p=>out.push({
           "O‘quv yili":year,"Semestr":semester,"Yo‘nalish kodi":p.directionCode||"","Guruhning to‘liq nomi":p.groupFullName||p.fullName||p.group||"","Guruhning qisqartirilgan nomi":p.groupShortName||p.group||"","Ta’lim shakli":p.educationType||"kunduzgi",
-          "Talabalar soni":Number(p.groupSize||0),"Boshlanish haftasi":Number(p.startWeek||1),"Tugash haftasi":Number(p.endWeek||16),
+          "Boshlanish haftasi":Number(p.startWeek||1),"Tugash haftasi":Number(p.endWeek||16),
           "Boshlanish juftligi":Number(p.startPair||1),"Tugash juftligi":Number(p.endPair||8),
           "O‘qish kunlari":(p.allowedDays||[]).join(", "),"Ruxsat etilgan binolar":(p.allowedBuildings||[]).join(", "),"Izoh":p.note||""
         }));
@@ -14965,6 +15009,11 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
             )||null;
           }
 
+          const requestedGroup=incomingGroup||existing?.group;
+          const requestedRoom=txt(["Xona","Auditoriya","Room"]).replace(/\s*-?xona\s*$/gi,"").trim(),requestedBuilding=normalizeImportedBuilding(pickBuildingCol(r));
+          const targetRoom=masterRoom(requestedRoom||existing?.room,requestedBuilding||(!requestedRoom?existing?.roomBuilding:''),requestedRoom||requestedBuilding?'':existing?.roomId);
+          if(!targetRoom){markSkip("Xonalar bo‘limida mos xona/bino topilmadi");return;}
+          const preview={group:requestedGroup,additionalGroups:present(["Qo‘shimcha guruhlar","Qo'shimcha guruhlar","Additional groups"])?bulkList(raw(["Qo‘shimcha guruhlar","Qo'shimcha guruhlar","Additional groups"])):existing?.additionalGroups||[],roomId:targetRoom.id,room:targetRoom.name,roomBuilding:targetRoom.building};const masterError=masterLessonInput(preview);if(masterError){markSkip(masterError);return;}
           if(existing){
             assignText(existing,"day",dayRaw);
             if(hasValue(weekRaw))existing.weekType=bulkWeekType(weekRaw);
@@ -14972,9 +15021,9 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
             if(hasValue(pairRaw)&&pairTimes[pair]){existing.pair=pair;existing.start=pairTimes[pair].start;existing.end=pairTimes[pair].end}
             assignText(existing,"subject",raw(["Fan","Fan nomi","Subject"]));
             assignText(existing,"group",raw(["Guruh","Guruh / yo‘nalish","Guruh/yo‘nalish","Group"]));
-            assignNumber(existing,"groupSize",raw(["Guruh soni","Talabalar soni","Group size"]));
+            existing.groupSize=preview.groupSize;
             assignText(existing,"type",raw(["Turi","Tur","Dars turi","Type"]));
-            assignText(existing,"educationType",raw(["Ta’lim shakli","Talim shakli","Education type"]));
+            existing.educationType=preview.educationType;
             if(present(["Qo‘shimcha guruhlar","Qo'shimcha guruhlar","Additional groups"]))existing.additionalGroups=bulkList(raw(["Qo‘shimcha guruhlar","Qo'shimcha guruhlar","Additional groups"]));
             if(present(["Almashtiruvchi o‘qituvchi","Almashtiruvchi oqituvchi","Substitute teacher"])){
               const subName=txt(["Almashtiruvchi o‘qituvchi","Almashtiruvchi oqituvchi","Substitute teacher"]);
@@ -14984,43 +15033,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
             assignText(existing,"status",raw(["Holat","Status"]));
             assignText(existing,"note",raw(["Izoh","Note"]));
 
-            const roomName=txt(["Xona","Room"]).replace(/-?xona/gi,"").trim();
-            const building=normalizeImportedBuilding(pickBuildingCol(r));
-            if(roomName){
-              const sameNameRooms=rooms().filter(x=>bulkNorm(x.name)===bulkNorm(roomName));
-              let rr=sameNameRooms.find(x=>!building||bulkNorm(x.building)===bulkNorm(building))||null;
-              if(!rr && sameNameRooms.length===1){
-                rr=sameNameRooms[0];
-                if(building && (rr.capacitySource==="excel-auto" || !String(rr.building||"").trim() || bulkNorm(rr.building)===bulkNorm("1-bino"))){
-                  rr.building=building;
-                }
-              }
-              if(!rr){
-                rr={
-                  id:Date.now()+Math.random(),
-                  name:roomName,
-                  building:building||"1-bino",
-                  capacity:Math.max(1,Number(raw(["Xona sig‘imi","Sig‘im","Sig'imi","Capacity"]))||Number(raw(["Guruh soni","Talabalar soni","Group size"]))||30),
-                  capacityEstimated:true,
-                  capacitySource:"excel-auto",
-                  type:"Oddiy auditoriya"
-                };
-                db.rooms=db.rooms||[];
-                db.rooms.push(rr);
-              }
-              if(building && rr && (rr.capacitySource==="excel-auto" || !String(rr.building||"").trim())){
-                rr.building=building;
-              }
-              existing.room=rr.name;
-              existing.roomId=rr.id;
-              existing.roomBuilding=building||rr.building||"";
-            }else if(building&&existing.roomId){
-              const rr=rooms().find(x=>String(x.id)===String(existing.roomId));
-              if(rr){
-                if(rr.capacitySource==="excel-auto" || !String(rr.building||"").trim() || bulkNorm(rr.building)===bulkNorm("1-bino")) rr.building=building;
-                existing.roomBuilding=building;
-              }
-            }
+            existing.room=targetRoom.name;existing.roomId=targetRoom.id;existing.roomBuilding=targetRoom.building||'';masterLesson(existing);
             const validation=typeof validateLesson==="function"?validateLesson(existing,t.id,existing.id):{errs:[]};
             const errs=Array.isArray(validation)?validation:(validation?.errs||[]);
             if(errs.length){
@@ -15035,23 +15048,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
 
           // Yangi dars yaratish uchun asosiy maydonlar to‘liq bo‘lishi kerak.
           const roomName=txt(["Xona","Auditoriya","Room"]).replace(/\s*-?xona\s*$/gi,"").trim(), building=normalizeImportedBuilding(pickBuildingCol(r));
-          const roomCandidates=rooms().filter(x=>bulkNorm(x.name)===bulkNorm(roomName));
-          let rr=roomCandidates.find(x=>!building||bulkNorm(x.building)===bulkNorm(building))||null;
-          if(!rr&&roomCandidates.length===1){
-            rr=roomCandidates[0];
-            // Oldingi Excel importda default 1-bino tushib qolgan bo‘lsa, Excel’dagi aniq binoga yangilanadi.
-            if(building && (rr.capacitySource==="excel-auto" || !String(rr.building||"").trim() || bulkNorm(rr.building)===bulkNorm("1-bino"))){
-              rr.building=building;
-            }
-          }
-          // Dars importida xona Excelda bor-u, tizimda hali yaratilmagan bo‘lsa xona + bino birga avtomatik yaratiladi.
-          if(!rr && roomName){
-            rr={id:Date.now()+Math.random(),name:roomName,building:building||"1-bino",capacity:Math.max(1,Number(raw(["Xona sig‘imi","Sig‘im","Sig\'imi","Capacity"]))||Number(raw(["Guruh soni","Talabalar soni","Group size"]))||30),capacityEstimated:!present(["Xona sig‘imi","Sig‘im","Sig\'imi","Capacity"]),capacitySource:"excel-auto",type:"Oddiy auditoriya"};
-            db.rooms=db.rooms||[];db.rooms.push(rr);
-          }
-          if(rr && building && (rr.capacitySource==="excel-auto" || !String(rr.building||"").trim())){
-            rr.building=building;
-          }
+          const rr=targetRoom;
           const subject=txt(["Fan","Fan nomi","Fan nomi ","Subject"]),group=txt(["Guruh","Guruh / yo‘nalish","Guruh/yo‘nalish","Group"]);
           if(!day){markSkip("Hafta kuni bo‘sh yoki tanilmadi");return}
           if(!pair||!pairTimes[pair]){markSkip("Juftlik bo‘sh yoki tanilmadi");return}
@@ -15094,7 +15091,6 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
             if(directionCode)existing.directionCode=directionCode;
             if(groupFullName)existing.groupFullName=groupFullName;
             assignText(existing,"educationType",raw(["Ta’lim shakli","Talim shakli","Education type"]));
-            assignNumber(existing,"groupSize",raw(["Talabalar soni","Guruh soni","Students"]));
             assignNumber(existing,"startWeek",raw(["Boshlanish haftasi","Start week"]));
             assignNumber(existing,"endWeek",raw(["Tugash haftasi","End week"]));
             assignNumber(existing,"startPair",raw(["Boshlanish juftligi","Start pair"]));
@@ -15107,7 +15103,6 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
           }
           db.groupStudyProfiles[pk][key]={group,groupShortName:group,directionCode,groupFullName:groupFullName||group,
             educationType:txt(["Ta’lim shakli","Talim shakli","Education type"])||"kunduzgi",
-            groupSize:present(["Talabalar soni","Guruh soni","Students"])?Number(raw(["Talabalar soni","Guruh soni","Students"]))||0:0,
             startWeek:present(["Boshlanish haftasi","Start week"])?Number(raw(["Boshlanish haftasi","Start week"]))||1:1,
             endWeek:present(["Tugash haftasi","End week"])?Number(raw(["Tugash haftasi","End week"]))||16:16,
             startPair:present(["Boshlanish juftligi","Start pair"])?Number(raw(["Boshlanish juftligi","Start pair"]))||1:1,
@@ -15350,7 +15345,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
         <div class="ultra-full"><label class="ultra-label">O‘qituvchi</label><select class="ultra-input" data-f="teacher">${dragTeacherOptions(t.id)}</select></div>
         <div class="ultra-full"><label class="ultra-label">Fan</label><input class="ultra-input" data-f="subject" value="${escU(l.subject||"")}"></div>
         <div><label class="ultra-label">Guruh</label><input class="ultra-input" data-f="group" value="${escU(l.group||"")}"></div>
-        <div><label class="ultra-label">Talabalar soni</label><input class="ultra-input" data-f="groupSize" type="number" min="1" value="${Number(l.groupSize||1)}"></div>
+        <div><label class="ultra-label">Talabalar soni</label><input class="ultra-input" data-f="groupSize" type="number" min="1" value="${Number(l.groupSize||1)}" readonly title="Talabalar ro‘yxatidan avtomatik"></div>
         <div><label class="ultra-label">Kun</label><select class="ultra-input" data-f="day">${DAYS.map(d=>`<option ${d===l.day?"selected":""}>${d}</option>`).join("")}</select></div>
         <div><label class="ultra-label">Juftlik</label><select class="ultra-input" data-f="pair">${[1,2,3,4,5,6,7,8].map(p=>`<option value="${p}" ${Number(l.pair)===p?"selected":""}>${p}-juftlik</option>`).join("")}</select></div>
         <div><label class="ultra-label">Xona</label><select class="ultra-input" data-f="room">${dragRoomOptions(l)}</select></div>
@@ -15374,9 +15369,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
   }
   function dragFilterToolbar(){
     const ts=teachers().slice().sort((a,b)=>scheduleTeacherName(a).localeCompare(scheduleTeacherName(b),"uz"));
-    const groups=new Set();
-    if(Array.isArray(db.groups))db.groups.forEach(g=>{const name=typeof g==="string"?g:(g.name||g.group||g.title||g.code||"");if(name)groups.add(String(name).trim())});
-    lessons().forEach(({l})=>dragLessonGroups(l).forEach(g=>groups.add(g)));
+    const groups=new Set(linkedGroupNames());
     const gs=[...groups].sort((a,b)=>a.localeCompare(b,"uz",{numeric:true}));
     return `<div class="drag-filter-toolbar">
       <div class="drag-filter-fields">
@@ -15656,6 +15649,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
             cancelled:!!val("cancelled")?.checked
           };
 
+          const masterError=masterLessonInput(cand);if(masterError){showAlert(masterError,"error");return;}
           if(!cand.subject||!cand.group||!cand.groupSize){
             showAlert?.("Fan, guruh va talabalar sonini to‘liq kiriting.","error");return;
           }
@@ -17325,16 +17319,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
   function teacherSource(){
     try{return typeof scopedTeachers==='function'?scopedTeachers():(db.teachers||[])}catch(e){return db.teachers||[]}
   }
-  function knownGroups(){
-    const map=new Map();
-    teacherSource().forEach(t=>(t.schedule||[]).forEach(l=>{
-      const name=String(l.group||'').trim();if(!name)return;
-      const k=norm(name);if(!map.has(k))map.set(k,{name,size:0});
-      const x=map.get(k);x.size=Math.max(Number(x.size||0),Number(l.groupSize||0));
-    }));
-    Object.values(ensure()).forEach(p=>{const k=norm(p.group);if(k&&!map.has(k))map.set(k,{name:p.group,size:Number(p.groupSize||0)})});
-    return [...map.values()].sort((a,b)=>a.name.localeCompare(b.name,'uz'));
-  }
+  function knownGroups(){return linkedGroupCatalog().groups;}
   function knownBuildings(){
     const set=new Set();
     (db.rooms||[]).forEach(r=>{const x=niceBuilding(r.building);if(x)set.add(x)});
@@ -17347,12 +17332,9 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
     });
   }
   function getProfile(group,year=db.settings?.academicYear,semester=db.settings?.semester){
-    const target=norm(group);const k=periodKey(year,semester), bucket=db.groupStudyProfiles?.[k]||{};
-    const direct=bucket[target];if(direct)return direct;
-    const matchBucket=b=>Object.values(b||{}).find(p=>[p?.group,p?.groupShortName,p?.groupFullName].some(v=>norm(v)===target));
-    const local=matchBucket(bucket);if(local)return local;
-    try{for(const b of Object.values(db.groupStudyProfiles||{})){const p=matchBucket(b);if(p)return p}}catch(e){}
-    return null;
+    const scope=linkedGroupScope(year,semester),target=linkedGroupKey(group),profiles=Object.values(db.groupStudyProfiles?.[periodKey(year,semester)]||{}).filter(p=>p&&(!scope.department||!p.department||linkedGroupKey(p.department)===linkedGroupKey(scope.department)));
+    if(!target)return null;const direct=profiles.filter(p=>linkedGroupKey(p.groupShortName||p.group)===target);if(direct.length===1)return direct[0];if(direct.length>1)return null;
+    const aliases=profiles.filter(p=>[p.group,p.groupFullName,p.fullName].some(v=>linkedGroupKey(v)===target));return aliases.length===1?aliases[0]:null;
   }
   window.getGroupStudyProfile=getProfile;
   window.getGroupStudyPeriodKey=periodKey;
@@ -17381,7 +17363,6 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
     if(q('groupStudyDirectionPreview'))q('groupStudyDirectionPreview').innerHTML='';
     if(q('groupStudyName')){q('groupStudyName').value='';q('groupStudyName').dataset.manual='0';q('groupStudyName').dataset.lastAuto=''}
     if(q('groupStudyEducationType'))q('groupStudyEducationType').value='kunduzgi';
-    if(q('groupStudySize'))q('groupStudySize').value='';
     if(q('groupStudyStartWeek'))q('groupStudyStartWeek').value=1;
     if(q('groupStudyEndWeek'))q('groupStudyEndWeek').value=currentWeeks();
     if(q('groupStudyStartPair'))q('groupStudyStartPair').value='1';
@@ -17425,10 +17406,6 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
     shortEl.dataset.lastAuto=generated;
     shortEl.dataset.manual=(shortEl.value.trim()&&shortEl.value.trim()!==generated)?'1':'0';
   }
-  function syncGroupSizeFromKnown(){
-    const name=q('groupStudyName')?.value||'';const x=knownGroups().find(g=>norm(g.name)===norm(name));
-    if(x&&x.size&&q('groupStudySize')&&!q('groupStudySize').value)q('groupStudySize').value=x.size;
-  }
   function saveProfile(){
     const bucket=ensure();
     const directionCode=cleanDirectionCode(q('groupStudyDirectionCode')?.value||'');
@@ -17437,7 +17414,6 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
     const start=Number(q('groupStudyStartWeek')?.value||1), end=Number(q('groupStudyEndWeek')?.value||currentWeeks());
     const startPair=Number(q('groupStudyStartPair')?.value||1), endPair=Number(q('groupStudyEndPair')?.value||8);
     const max=currentWeeks();const buildings=selectedBuildings();const days=selectedDays();
-    const size=Number(q('groupStudySize')?.value||0);
     if(!directionCode)return showAlert?.('Yo‘nalish kodini kiriting.','error');
     if(!groupFullName)return showAlert?.('Guruhning to‘liq nomini kiriting.','error');
     if(!group)return showAlert?.('Guruhning qisqartirilgan nomini kiriting.','error');
@@ -17448,9 +17424,10 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
     if(!days.length)return showAlert?.('Kamida bitta o‘qish hafta kunini tanlang.','error');
     if(!buildings.length)return showAlert?.('Kamida bitta ruxsat etilgan binoni tanlang.','error');
     const editKey=q('groupStudyEditKey')?.value||'';const key=norm(group);
-    if(editKey&&editKey!==key)delete bucket[editKey];
+    if(bucket[key]&&editKey!==key)return showAlert?.('Bu guruh mavjud. Takroriy yozuv yaratmasdan Tahrirlash tugmasidan foydalaning.','error');
+    if(editKey&&editKey!==key){const old=bucket[editKey];if(!old)return showAlert?.('Avvalgi guruh topilmadi.','error');const reason=linkedRenameGroup(old.groupShortName||old.group,group);if(reason)return showAlert?.(reason,'error');delete bucket[editKey];}
     bucket[key]={
-      group,groupShortName:group,directionCode,groupFullName,educationType:q('groupStudyEducationType')?.value||'kunduzgi',groupSize:size>0?size:0,
+      group,groupShortName:group,directionCode,groupFullName,educationType:q('groupStudyEducationType')?.value||'kunduzgi',
       startWeek:start,endWeek:end,startPair,endPair,allowedDays:[...new Set(days)],allowedBuildings:[...new Set(buildings)],note:String(q('groupStudyNote')?.value||'').trim(),
       department:activeDepartment(),academicYear:String(db.settings?.academicYear||''),semester:String(db.settings?.semester||''),updatedAt:new Date().toISOString()
     };
@@ -17476,22 +17453,22 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
     if(q('groupStudyFullName'))q('groupStudyFullName').value=p.groupFullName||p.fullName||p.group||'';
     syncDirectionPreview();
     if(q('groupStudyName')){q('groupStudyName').value=p.groupShortName||p.group||'';const auto=smartGroupAbbreviation(q('groupStudyFullName')?.value||'');q('groupStudyName').dataset.lastAuto=auto;q('groupStudyName').dataset.manual=(q('groupStudyName').value&&q('groupStudyName').value!==auto)?'1':'0'}
-    q('groupStudyEducationType').value=p.educationType||'kunduzgi';q('groupStudySize').value=p.groupSize||'';
+    q('groupStudyEducationType').value=p.educationType||'kunduzgi';
     q('groupStudyStartWeek').value=p.startWeek||1;q('groupStudyEndWeek').value=p.endWeek||currentWeeks();
     q('groupStudyStartPair').value=String(p.startPair||1);q('groupStudyEndPair').value=String(p.endPair||8);
     q('groupStudyNote').value=p.note||'';renderDays(p.allowedDays||STUDY_DAYS);renderBuildings(p.allowedBuildings||[]);syncGroupShortName(false);
     q('saveGroupStudyBtn').textContent='O‘zgarishlarni saqlash';q('adminPanel')?.scrollTo({top:0,behavior:'smooth'});
   }
   function deleteProfile(key){
-    const p=ensure()[key];if(!p)return;if(!confirm(`${p.groupShortName||p.group} — ${p.groupFullName||''} guruhi sozlamasi o‘chirilsinmi?`))return;
+    const p=ensure()[key];if(!p)return;if(p.department&&linkedGroupScope().department&&linkedGroupKey(p.department)!==linkedGroupKey(linkedGroupScope().department))return showAlert?.('Guruh boshqa kafedraga tegishli.','error');if(!confirm(`${p.groupShortName||p.group} — ${p.groupFullName||''} guruhi sozlamasi o‘chirilsinmi?`))return;
     delete ensure()[key];try{save()}catch(e){}render();showAlert?.('Guruh sozlamasi o‘chirildi.','ok');
   }
   window.editGroupStudyProfile=editProfile;window.deleteGroupStudyProfile=deleteProfile;
 
   function render(){
-    if(!q('groupStudyList'))return;const bucket=ensure(), groups=knownGroups(), max=currentWeeks();
-    const configured=Object.values(bucket), configuredKeys=new Set(configured.map(p=>norm(p.groupShortName||p.group)));
-    const missing=groups.filter(g=>!configuredKeys.has(norm(g.name)));
+    if(!q('groupStudyList'))return;const bucket=ensure(), groups=knownGroups(), max=currentWeeks();let notice=q('linkedGroupStudyNotice');if(!notice){notice=document.createElement('button');notice.type='button';notice.id='linkedGroupStudyNotice';notice.className='btn ghost';notice.style.cssText='width:100%;text-align:left;margin:5px 0';q('groupStudyList').before(notice);}linkedGroupNotice(notice);
+    const configured=groups.filter(g=>g.profile).map(g=>g.profile);
+    const missing=groups.filter(g=>!g.profile);
     if(q('groupStudyKnownGroups'))q('groupStudyKnownGroups').innerHTML=groups.map(g=>`<option value="${escG(g.name)}"></option>`).join('');
     updateLimits();syncDirectionPreview();
     const search=norm(q('groupStudySearch')?.value||''), filter=q('groupStudyFilter')?.value||'all';
@@ -17508,10 +17485,10 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
       const p=x.p, key=norm(p.groupShortName||p.group), duration=Number(p.endWeek)-Number(p.startWeek)+1;
       const shortName=p.groupShortName||p.group||'',fullName=p.groupFullName||p.fullName||p.group||'',directionCode=p.directionCode||'—';
       const directionDisplay=directionCodeName(directionCode,fullName);
-      return `<div class="group-study-row"><div class="group-study-row-top"><div><div class="group-study-row-title">${escG(shortName)}</div><div class="group-study-row-meta"><b>${escG(directionDisplay||fullName)}</b><br>${escG(p.educationType||'kunduzgi')} · ${Number(p.startWeek)}–${Number(p.endWeek)}-hafta (${duration} hafta) · ${Number(p.startPair||1)}–${Number(p.endPair||8)}-juftlik${p.groupSize?` · ${p.groupSize} talaba`:''}${p.note?`<br>${escG(p.note)}`:''}</div><div>${(p.allowedDays&&p.allowedDays.length?p.allowedDays:STUDY_DAYS).map(d=>`<span class="group-study-badge">${escG(d)}</span>`).join('')} ${(p.allowedBuildings||[]).map(b=>`<span class="group-study-badge">${escG(b)}</span>`).join('')}</div></div><span class="group-study-badge">Sozlangan</span></div><div class="actions"><button type="button" class="btn ghost" onclick="editGroupStudyProfile('${escG(key).replace(/'/g,'&#39;')}')">Tahrirlash</button><button type="button" class="btn danger" onclick="deleteGroupStudyProfile('${escG(key).replace(/'/g,'&#39;')}')">O‘chirish</button></div></div>`;
+      return `<div class="group-study-row"><div class="group-study-row-top"><div><div class="group-study-row-title">${escG(shortName)}</div><div class="group-study-row-meta"><b>${escG(directionDisplay||fullName)}</b><br>${escG(p.educationType||'kunduzgi')} · ${Number(p.startWeek)}–${Number(p.endWeek)}-hafta (${duration} hafta) · ${Number(p.startPair||1)}–${Number(p.endPair||8)}-juftlik${p.note?`<br>${escG(p.note)}`:''}</div><div>${(p.allowedDays&&p.allowedDays.length?p.allowedDays:STUDY_DAYS).map(d=>`<span class="group-study-badge">${escG(d)}</span>`).join('')} ${(p.allowedBuildings||[]).map(b=>`<span class="group-study-badge">${escG(b)}</span>`).join('')}</div></div><span class="group-study-badge">Sozlangan</span></div><div class="actions"><button type="button" class="btn ghost" onclick="editGroupStudyProfile('${escG(key).replace(/'/g,'&#39;')}')">Tahrirlash</button><button type="button" class="btn danger" onclick="deleteGroupStudyProfile('${escG(key).replace(/'/g,'&#39;')}')">O‘chirish</button></div></div>`;
     }).join(''):'<div class="empty">Mos guruh topilmadi.</div>';
   }
-  window.startGroupStudyProfile=function(name){clearForm();if(q('groupStudyName')){q('groupStudyName').value=name||'';q('groupStudyName').dataset.manual=name?'1':'0'}syncGroupSizeFromKnown();(q('groupStudyDirectionCode')||q('groupStudyFullName')||q('groupStudyName'))?.focus()};
+  window.startGroupStudyProfile=function(name){clearForm();if(q('groupStudyName')){q('groupStudyName').value=name||'';q('groupStudyName').dataset.manual=name?'1':'0'}(q('groupStudyDirectionCode')||q('groupStudyFullName')||q('groupStudyName'))?.focus()};
   window.renderGroupStudyProfiles=render;
 
   // Existing lesson week logic now respects a configured group study period.
@@ -17771,7 +17748,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
     q('groupStudyFullName')?.addEventListener('input',()=>{syncDirectionPreview();syncGroupShortName(false)});
     q('groupStudyFullName')?.addEventListener('change',syncDirectionPreview);
     q('groupStudyName')?.addEventListener('input',markGroupShortManual);
-    q('groupStudyName')?.addEventListener('change',()=>{markGroupShortManual();syncGroupSizeFromKnown()});
+    q('groupStudyName')?.addEventListener('change',()=>{markGroupShortManual()});
     q('groupStudySearch')?.addEventListener('input',render);q('groupStudyFilter')?.addEventListener('change',render);
     q('groupStudyAddBuildingBtn')?.addEventListener('click',()=>{
       const val=niceBuilding(q('groupStudyCustomBuilding')?.value||'');if(!val)return;
@@ -20811,54 +20788,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
  function ensure(){if(!db.dataCollection||typeof db.dataCollection!=='object')db.dataCollection={requests:[],submissions:[]};if(!Array.isArray(db.dataCollection.requests))db.dataCollection.requests=[];if(!Array.isArray(db.dataCollection.submissions))db.dataCollection.submissions=[];}
  function persist(){ensure();try{save()}catch(e){localStorage.setItem('dispatchDB',JSON.stringify(db))}}
  function activeReq(){ensure();return db.dataCollection.requests.find(r=>String(r.id)===String(window.dcActiveRequestId))||db.dataCollection.requests[0]||null}
- function dcScheduleDirections(){
-  // Barcha o‘quv davrlari profillari va haqiqiy dars jadvalidagi guruhlar.
-  const rows=new Map(), knownGroups=new Set(), profiledGroups=new Set();
-  const norm=v=>String(v??'').trim().replace(/\s+/g,' ').toLocaleLowerCase('uz');
-  const registerGroup=v=>{const n=String(v??'').trim();if(n)knownGroups.add(n)};
-  const register=(label,groups)=>{
-   label=String(label||'').trim();if(!label)return;
-   const key=norm(label);
-   if(!rows.has(key))rows.set(key,{label,groups:new Set()});
-   (groups||[]).forEach(group=>{const n=norm(group);if(n)rows.get(key).groups.add(n)});
-  };
-  Object.values(db.groupStudyProfiles||{}).forEach(bucket=>{
-   Object.values(bucket||{}).forEach(p=>{
-    if(!p||typeof p!=='object')return;
-    const code=String(p.directionCode||'').trim();
-    const name=String(p.groupFullName||p.fullName||'').trim();
-    const groups=[p.group,p.groupShortName].filter(Boolean);
-    groups.forEach(x=>{registerGroup(x);profiledGroups.add(norm(x))});
-    // Kod yoki to‘liq nom bor bo‘lsa, o‘sha ma’lumotni aynan ko‘rsatamiz.
-    if(code||name)register(code&&name?code+' — '+name:(name||code),groups);
-   });
-  });
-  (db.teachers||[]).forEach(t=>(t.schedule||[]).forEach(l=>{
-   if(!l)return;
-   const groups=typeof lessonGroupList==='function'?lessonGroupList(l):[l.group,...(l.additionalGroups||[])];
-   groups.forEach(registerGroup);
-   // Darsning o‘zida yo‘nalish ma’lumoti saqlangan bo‘lsa, uni ham qo‘shamiz.
-   const code=String(l.directionCode||'').trim();
-   const name=String(l.directionName||l.educationDirection||'').trim();
-   if(code||name)register(code&&name?code+' — '+name:(name||code),groups);
-  }));
-  (db.groups||[]).forEach(item=>{
-   if(typeof item==='string'){registerGroup(item);return}
-   if(!item||typeof item!=='object')return;
-   const group=item.group||item.name||item.code||item.title;
-   registerGroup(group);
-   const code=String(item.directionCode||'').trim();
-   const name=String(item.directionName||item.educationDirection||'').trim();
-   if(code||name)register(code&&name?code+' — '+name:(name||code),[group]);
-  });
-  // Yo‘nalish nomi kiritilmagan jadval guruhlari ham tanlovdan yo‘qolmaydi.
-  for(const group of knownGroups){
-   const key=norm(group);
-   const covered=[...rows.values()].some(row=>row.groups.has(key));
-   if(!covered)register(group,[group]);
-  }
-  return [...rows.values()].sort((a,b)=>a.label.localeCompare(b.label,'uz',{numeric:true}));
- }
+ function dcScheduleDirections(){const rows=new Map();for(const g of linkedGroupCatalog().groups){const p=g.profile||{},code=String(p.directionCode||'').trim(),name=String(p.groupFullName||p.fullName||'').trim(),label=code&&name?code+' — '+name:(name||code||g.name),key=linkedGroupKey(label);if(!rows.has(key))rows.set(key,{label,groups:new Set()});rows.get(key).groups.add(g.name);}return [...rows.values()].sort((a,b)=>a.label.localeCompare(b.label,'uz',{numeric:true}));}
  function dcRequestDirections(r){
   const a=Array.isArray(r?.studentDirections)?r.studentDirections:[];
   return [...new Set([...a,r?.studentDirection].map(v=>String(v||'').trim()).filter(Boolean))];
@@ -20876,10 +20806,10 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
    // Yo‘nalishlar bazasida talabalar F.I.Sh. mavjud emas: mos yo‘nalishdagi
    // guruhlarga dars beradigan o‘qituvchilarni mavjud jadval asosida tanlaymiz.
    const eligible=new Set();
-   dcScheduleDirections().filter(d=>dcRequestDirections(r).includes(d.label)).forEach(d=>d.groups.forEach(group=>eligible.add(group)));
+   dcScheduleDirections().filter(d=>dcRequestDirections(r).includes(d.label)).forEach(d=>d.groups.forEach(group=>eligible.add(linkedGroupKey(group))));
    a=a.filter(t=>(t.schedule||[]).some(l=>{
     const groups=typeof lessonGroupList==='function'?lessonGroupList(l):[l?.group,...(l?.additionalGroups||[])];
-    return groups.some(group=>eligible.has(String(group||'').trim().toLowerCase()));
+    return groups.some(group=>eligible.has(linkedGroupKey(group)));
    }));
   }
   return a;
@@ -21031,14 +20961,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
       localStorage.setItem('dispatchDB',JSON.stringify(db));
     }
     // Umumiy bulut bazasiga ham yozish (mavjud Firestore mexanizmi).
-    if(typeof cloudSyncEnabled!=='undefined' && cloudSyncEnabled){
-      if(typeof cloudReady!=='undefined' && cloudReady){
-        if(typeof cloudSaveTimer!=='undefined')clearTimeout(cloudSaveTimer);
-        if(typeof flushCloudSave==='function')cloudSaveTimer=setTimeout(flushCloudSave,180);
-      }else if(typeof cloudBootstrapInProgress!=='undefined' && !cloudBootstrapInProgress){
-        if(typeof localDirtyBeforeCloudReady!=='undefined')localDirtyBeforeCloudReady=true;
-      }
-    }
+    if(typeof cloudQueueSave==='function')cloudQueueSave();
   }catch(error){
     request.published=old;
     if(input)input.checked=old;
@@ -21100,14 +21023,7 @@ window.dcDeleteReq=function(id){
     db.dataCollection.submissions=oldSubmissions.filter(x=>String(x.requestId)!==key);
     if(typeof persistLocalDB==='function' && persistLocalDB()===false)throw Error('localStorage');
     // Firestore bilan saqlash navbatiga qo‘shamiz; o‘chirish tasdiqlanmaguncha qayta yuklash mumkin.
-    if(typeof cloudSyncEnabled!=='undefined' && cloudSyncEnabled){
-      if(typeof cloudReady!=='undefined' && cloudReady){
-        if(typeof cloudSaveTimer!=='undefined')clearTimeout(cloudSaveTimer);
-        if(typeof flushCloudSave==='function')cloudSaveTimer=setTimeout(flushCloudSave,180);
-      }else if(typeof cloudBootstrapInProgress!=='undefined' && !cloudBootstrapInProgress){
-        localDirtyBeforeCloudReady=true;
-      }
-    }
+    if(typeof cloudQueueSave==='function')cloudQueueSave();
   }catch(error){
     db.dataCollection.requests=oldRequests;
     db.dataCollection.submissions=oldSubmissions;
@@ -21313,15 +21229,12 @@ document.addEventListener('click',function(event){
   dcRequestDirections(r).forEach(direction=>{
    const d=catalog.find(x=>x.label===direction);
    if(d){d.groups.forEach(x=>{const value=String(x||'').trim();if(value)groupMap.set(value.toLocaleLowerCase('uz'),value)})}
-   else groupMap.set(direction.toLocaleLowerCase('uz'),direction);
+   else if(linkedGroupCatalog().resolve(direction)){const v=linkedGroupCatalog().resolve(direction).name;groupMap.set(v.toLocaleLowerCase('uz'),v);}
   });
   return [...groupMap.values()].sort((a,b)=>a.localeCompare(b,'uz',{numeric:true}));
  }
  function groupMatchesStudentRequest(r,group){return studentDirected(r)&&studentRequestGroups(r).some(g=>g.toLocaleLowerCase('uz')===String(group||'').trim().toLocaleLowerCase('uz'))}
- function studentRoster(group){
-  const raw=[...(Array.isArray(db.students)?db.students:[]),...(Array.isArray(db.studentRecords)?db.studentRecords:[])];
-  return raw.filter(x=>x&&typeof x==='object'&&String(x.group||x.groupName||x.groupCode||'').trim().toLocaleLowerCase('uz')===String(group||'').trim().toLocaleLowerCase('uz')).map(x=>({name:String(x.name||x.fullName||[x.lastName,x.firstName].filter(Boolean).join(' ')||'').trim()})).filter(x=>x.name);
- }
+ function studentRoster(group){return linkedStudentRoster(group);}
  function renderStudentKiosk(r){
   const groups=[...new Set(publishedReqs().filter(studentDirected).flatMap(studentRequestGroups))].sort((a,b)=>a.localeCompare(b,'uz',{numeric:true}));
   g('dcKTitle').textContent='So‘rovni to‘ldirish';
@@ -21736,7 +21649,7 @@ document.addEventListener('click',function(event){
           let room=null;
           if(String(x.rp.name||'').trim()){
             room=(db.rooms||[]).find(rr=>{const rn=typeof normalizePhysicalRoom==='function'?normalizePhysicalRoom(rr.name):normT(rr.name),xn=typeof normalizePhysicalRoom==='function'?normalizePhysicalRoom(x.rp.name):normT(x.rp.name),rb=typeof normalizeBuilding==='function'?normalizeBuilding(rr.building):normT(rr.building),xb=typeof normalizeBuilding==='function'?normalizeBuilding(x.rp.building):normT(x.rp.building);return rn===xn&&(!x.rp.building||rb===xb)});
-            if(!room){room={id:Date.now()+Math.random(),name:x.rp.name,capacity:Number(value(x.r,['Xona sig‘imi','Sig‘im',"Sig'imi",'Capacity'])||value(x.r,['Talabalar soni','Guruh soni','Group size'])||30),capacityEstimated:true,capacitySource:'excel-auto',type:String(value(x.r,['Xona turi','Auditoriya turi'])||'Oddiy auditoriya'),building:x.rp.building||'1-bino'};db.rooms=db.rooms||[];db.rooms.push(room);createdRooms++}
+            if(!room){skipped++;reasons.push(`${x.idx+2}-qator: Xonalar bo‘limida mos xona topilmadi.`);continue}
           }
           const pt=pairTimes[x.pair],st=lessonStatus(value(x.r,['Holati','Holat','Status'])),edu=normT(value(x.r,['Ta’lim shakli',"Ta'lim shakli",'Education type']))||'kunduzgi';
           const lesson={id:x.old?.id||Date.now()+Math.random(),day:x.day,weekType:x.weekType,singleDate:String(value(x.r,['Bir kunlik sana','Sana','Date'])||'').trim(),pair:x.pair,start:String(value(x.r,['Boshlanish vaqti','Start'])||'').trim()||pt.start,end:String(value(x.r,['Tugash vaqti','End'])||'').trim()||pt.end,subject:x.subject,group:x.group,additionalGroups:[],groupSize:Number(value(x.r,['Talabalar soni','Guruh soni','Group size'])||1),room:room?room.name:'',roomId:room?room.id:'',roomBuilding:room?(room.building||''):(x.rp.building||''),type:String(value(x.r,['Dars turi','Turi','Type'])||'Ma’ruza'),substituteTeacherId:'',status:st.status,cancelled:st.cancelled,note:String(value(x.r,['Izoh','Note'])||''),educationType:edu.includes('sirt')?'sirtqi':'kunduzgi',startWeek:1,endWeek:Number((db.settings&&db.settings.semesterWeeks)||16)};
@@ -22111,7 +22024,7 @@ document.addEventListener('click',function(event){
       if(!parsed.length)return showCalendarMsg(`Mos dars qatori topilmadi.${reasons.length?'<br>'+reasons.slice(0,8).map(x=>'• '+escC(x)).join('<br>'):''}`,'warn');
       const replacing=new Set();parsed.forEach(x=>{const same=(x.t.schedule||[]).filter(l=>!l.cancelled&&l.day===x.day&&Number(l.pair)===x.pair&&String(l.weekType||'doim')===x.weekType);let old=same.length===1?same[0]:null;if(!old&&same.length>1){const ex=same.filter(l=>normC(l.subject)===normC(x.subject)&&normC(l.group)===normC(x.group));if(ex.length===1)old=ex[0]}x.old=old;if(old?.id!=null)replacing.add(String(old.id))});
       const prev=window.__excelImportReplacingLessonIds;window.__excelImportReplacingLessonIds=replacing;let added=0,updated=0,createdRooms=0;
-      try{for(const x of parsed){let room=null;if(String(x.rp.name||'').trim()){room=(db.rooms||[]).find(rr=>{const rn=typeof normalizePhysicalRoom==='function'?normalizePhysicalRoom(rr.name):normC(rr.name),xn=typeof normalizePhysicalRoom==='function'?normalizePhysicalRoom(x.rp.name):normC(x.rp.name),rb=typeof normalizeBuilding==='function'?normalizeBuilding(rr.building):normC(rr.building),xb=typeof normalizeBuilding==='function'?normalizeBuilding(x.rp.building):normC(x.rp.building);return rn===xn&&(!x.rp.building||rb===xb)});if(!room){room={id:Date.now()+Math.random(),name:x.rp.name,capacity:Number(value(x.r,['Xona sig‘imi','Sig‘im',"Sig'imi",'Capacity'])||value(x.r,['Talabalar soni','Guruh soni','Group size'])||30),capacityEstimated:true,capacitySource:'excel-auto',type:String(value(x.r,['Xona turi','Auditoriya turi'])||'Oddiy auditoriya'),building:x.rp.building||'1-bino'};db.rooms=db.rooms||[];db.rooms.push(room);createdRooms++}}const pt=pairTimes[x.pair],st=statusInfo(value(x.r,['Holati','Holat','Status'])),edu=normC(value(x.r,['Ta’lim shakli',"Ta'lim shakli",'Education type']))||'kunduzgi';const lesson={id:x.old?.id||Date.now()+Math.random(),day:x.day,weekType:x.weekType,singleDate:String(value(x.r,['Bir kunlik sana','Sana','Date'])||'').trim(),pair:x.pair,start:String(value(x.r,['Boshlanish vaqti','Start'])||'').trim()||pt.start,end:String(value(x.r,['Tugash vaqti','End'])||'').trim()||pt.end,subject:x.subject,group:x.group,additionalGroups:[],groupSize:Number(value(x.r,['Talabalar soni','Guruh soni','Group size'])||1),room:room?room.name:'',roomId:room?room.id:'',roomBuilding:room?(room.building||''):(x.rp.building||''),type:String(value(x.r,['Dars turi','Turi','Type'])||'Ma’ruza'),substituteTeacherId:'',status:st.status,cancelled:st.cancelled,note:String(value(x.r,['Izoh','Note'])||''),educationType:edu.includes('sirt')?'sirtqi':'kunduzgi',startWeek:1,endWeek:Number((db.settings&&db.settings.semesterWeeks)||16)};if(lesson.weekType==='single'&&!lesson.singleDate){skipped++;reasons.push(`${x.idx+2}-qator: bir kunlik dars sanasi yo‘q.`);continue}const check=typeof validateLesson==='function'?validateLesson(lesson,x.t.id,x.old?.id||null):{errs:[]};if(check.errs?.length){lesson.excelImportConflict=true;lesson.excelImportConflictText=check.errs.join('; ')}else{lesson.excelImportConflict=false;lesson.excelImportConflictText=''}if(x.old){Object.assign(x.old,lesson,{id:x.old.id});updated++}else{x.t.schedule=x.t.schedule||[];x.t.schedule.push(lesson);added++}}}finally{window.__excelImportReplacingLessonIds=prev instanceof Set?prev:null}
+      try{for(const x of parsed){let room=null;if(String(x.rp.name||'').trim()){room=(db.rooms||[]).find(rr=>{const rn=typeof normalizePhysicalRoom==='function'?normalizePhysicalRoom(rr.name):normC(rr.name),xn=typeof normalizePhysicalRoom==='function'?normalizePhysicalRoom(x.rp.name):normC(x.rp.name),rb=typeof normalizeBuilding==='function'?normalizeBuilding(rr.building):normC(rr.building),xb=typeof normalizeBuilding==='function'?normalizeBuilding(x.rp.building):normC(x.rp.building);return rn===xn&&(!x.rp.building||rb===xb)});if(!room){skipped++;reasons.push(`${x.idx+2}-qator: Xonalar bo‘limida mos xona topilmadi.`);continue}}const pt=pairTimes[x.pair],st=statusInfo(value(x.r,['Holati','Holat','Status'])),edu=normC(value(x.r,['Ta’lim shakli',"Ta'lim shakli",'Education type']))||'kunduzgi';const lesson={id:x.old?.id||Date.now()+Math.random(),day:x.day,weekType:x.weekType,singleDate:String(value(x.r,['Bir kunlik sana','Sana','Date'])||'').trim(),pair:x.pair,start:String(value(x.r,['Boshlanish vaqti','Start'])||'').trim()||pt.start,end:String(value(x.r,['Tugash vaqti','End'])||'').trim()||pt.end,subject:x.subject,group:x.group,additionalGroups:[],groupSize:Number(value(x.r,['Talabalar soni','Guruh soni','Group size'])||1),room:room?room.name:'',roomId:room?room.id:'',roomBuilding:room?(room.building||''):(x.rp.building||''),type:String(value(x.r,['Dars turi','Turi','Type'])||'Ma’ruza'),substituteTeacherId:'',status:st.status,cancelled:st.cancelled,note:String(value(x.r,['Izoh','Note'])||''),educationType:edu.includes('sirt')?'sirtqi':'kunduzgi',startWeek:1,endWeek:Number((db.settings&&db.settings.semesterWeeks)||16)};if(lesson.weekType==='single'&&!lesson.singleDate){skipped++;reasons.push(`${x.idx+2}-qator: bir kunlik dars sanasi yo‘q.`);continue}const check=typeof validateLesson==='function'?validateLesson(lesson,x.t.id,x.old?.id||null):{errs:[]};if(check.errs?.length){lesson.excelImportConflict=true;lesson.excelImportConflictText=check.errs.join('; ')}else{lesson.excelImportConflict=false;lesson.excelImportConflictText=''}if(x.old){Object.assign(x.old,lesson,{id:x.old.id});updated++}else{x.t.schedule=x.t.schedule||[];x.t.schedule.push(lesson);added++}}}finally{window.__excelImportReplacingLessonIds=prev instanceof Set?prev:null}
       if(added||updated||createdRooms){try{if(typeof addHistory==='function')addHistory('Umumiy kalendar Excel import',`${chosen?chosen.name:'Umumiy'} · ${added} yangi · ${updated} yangilandi`)}catch(_e){}save();renderAll();renderCalendar()}
       const detail=reasons.slice(0,10).map(x=>'• '+escC(x)).join('<br>');showCalendarMsg(`Import yakunlandi. Yangi: <b>${added}</b> · Yangilandi: <b>${updated}</b>${createdRooms?` · Yangi xona: <b>${createdRooms}</b>`:''}${skipped?`<br>Kiritilmadi: <b>${skipped}</b>${detail?'<br>'+detail:''}`:''}`,skipped?'warn':'ok');
     }catch(err){console.error(err);showCalendarMsg('Excel importda xatolik: '+escC(err.message||err),'error')}
@@ -22314,8 +22227,7 @@ document.addEventListener('click',function(event){
  function teachers(){const data=getDB();try{return typeof scopedTeachers==='function'?scopedTeachers():(data.teachers||[])}catch(e){return data.teachers||[]}}
  function tname(t){try{return typeof scheduleTeacherName==='function'?scheduleTeacherName(t):(t.shortName||t.name||'')}catch(e){return t.name||''}}
  function lg(l){return [...new Set([l.group,...(Array.isArray(l.additionalGroups)?l.additionalGroups:[])].map(x=>String(x||'').trim()).filter(Boolean))]}
- function groups(){const d=getDB(),set=new Set();(d.groups||[]).forEach(g=>{const n=typeof g==='string'?g:(g.name||g.group||g.title||g.code||'');if(n)set.add(String(n).trim())});teachers().forEach(t=>(t.schedule||[]).forEach(l=>lg(l).forEach(g=>set.add(g))));return [...set].filter(Boolean).sort((a,b)=>a.localeCompare(b,'uz',{numeric:true}))}
- function passesType(type){const v=String(type||'').toLowerCase().replace(/[ʻʼ’‘`]/g,"'");return activeType==='all'||(activeType==='lecture'?(v.includes('maruza')||v.includes("ma'ruza")):v.includes('amaliy'))}
+ function groups(){return linkedGroupNames();}
  function lessons(){const out=[];teachers().forEach(t=>(t.schedule||[]).forEach(l=>{if(l.cancelled||String(l.status||'pending')!=='approved'||!passesType(l.type))return;const w=String(l.weekType||'doim').toLowerCase();if(activeWeek!=='all'&&w!=='doim'&&w!==activeWeek)return;const gs=lg(l);if(activeGroup&&!gs.includes(activeGroup))return;gs.forEach(g=>{if(!activeGroup||activeGroup===g)out.push({...l,teacher:t,displayGroup:g})})}));return out}
  function room(l){try{return typeof roomDisplay==='function'?roomDisplay(l.room,l.roomBuilding,l.roomId):[l.roomBuilding,l.room].filter(Boolean).join('-')}catch(e){return [l.roomBuilding,l.room].filter(Boolean).join('-')}}
  function timing(p){try{const x=pairTimes[p]||{};return `${x.start||''}–${x.end||''}`}catch(e){return ''}}
@@ -22479,6 +22391,7 @@ document.addEventListener('click',function(event){
        const pt=(typeof pairTimes!=='undefined'&&pairTimes[p])||{};
        const status=key(field(r,'Holati'));
        const lesson={day,pair:p,weekType,singleDate:String(field(r,'Bir kunlik sana')||'').trim(),subject,group,start:String(field(r,'Boshlanish vaqti')||pt.start||''),end:String(field(r,'Tugash vaqti')||pt.end||''),groupSize:Number(field(r,'Talabalar soni'))||1,room:roomName,roomBuilding:building,type:String(field(r,'Dars turi')||'Ma’ruza'),educationType:String(field(r,'Ta’lim shakli')||'kunduzgi'),startWeek:1,endWeek:Number(db.settings?.semesterWeeks||16),status:status.includes('tasdiq')&&!status.includes('kutil')?'approved':'pending',cancelled:status.includes('bekor'),note:String(field(r,'Izoh')||'')};
+       const masterError=masterLessonInput(lesson);if(masterError){skipped++;continue;}
        if(old){Object.assign(old,lesson);updated++}else{(teacher.schedule||(teacher.schedule=[])).push({...lesson,id:Date.now()+Math.random(),additionalGroups:[]});added++}changed.add(teacher);
      }
      if(typeof save==='function')save();if(typeof renderAll==='function')renderAll();render();
@@ -25312,7 +25225,7 @@ function saveCurrent(){
  localStorage.setItem(SUBJECTS_KEY,JSON.stringify(subjects));localStorage.setItem(BANKS_KEY,JSON.stringify(banks));parent.postMessage({type:&#x27;it-cloud-update&#x27;},&#x27;*&#x27;);return true;
 }
 function switchSubject(){
- const key=normSubject($(&#x27;subjectName&#x27;).value);if(key&amp;&amp;!mayManageSubject(key)){notify(&#x27;Bu fan sizga biriktirilmagan.&#x27;);return;}if(key===currentSubject)return;
+ const key=normSubject($(&#x27;subjectName&#x27;).value);if(key&amp;&amp;!getSubjects()[key]&amp;&amp;!parent.masterScheduleSubjects?.().some(n=&gt;normSubject(n)===key)){notify(&#x27;Fan dars jadvalida mavjud emas. Avval dars jadvaliga kiriting.&#x27;);return;}if(key&amp;&amp;!mayManageSubject(key)){notify(&#x27;Bu fan sizga biriktirilmagan.&#x27;);return;}if(key===currentSubject)return;
  if(currentSubject)saveCurrent();
  currentSubject=key;const meta=getSubjects()[key]||{},bank=getBanks()[key];if(!meta.subjectName&amp;&amp;key){const all=getSubjects();all[key]={...meta,subjectName:$(&#x27;subjectName&#x27;).value.trim()};localStorage.setItem(SUBJECTS_KEY,JSON.stringify(all))}questions=Array.isArray(bank)?bank:[];
  $(&#x27;accessLogin&#x27;).value=meta.accessLogin||&#x27;&#x27;;$(&#x27;accessPassword&#x27;).value=meta.accessPassword||&#x27;&#x27;;$(&#x27;teacherTestLogin&#x27;).value=meta.teacherTestLogin||&#x27;&#x27;;$(&#x27;teacherTestPassword&#x27;).value=meta.teacherTestPassword||&#x27;&#x27;;
@@ -27237,7 +27150,7 @@ function formatMathText(value){
    practiceField(key).addEventListener('change',()=>{savePersonalPractice();if(key==='allowQuestionHearts')refreshHearts();});
   }
   q('itRulesConsent').addEventListener('change',()=>{q('itConsentStart').disabled=!q('itRulesConsent').checked});
-  q('itIdentityForm').addEventListener('submit',e=>{e.preventDefault();if(!q('itRulesConsent').disabled&&!q('itRulesConsent').checked){q('itIdentityError').textContent='Testni boshlash uchun qoidalarga rozilik bildiring.';return}const name=q('itName').value.trim(),group=q('itGroup').value.trim();if(name.length<3||!group){q('itIdentityError').textContent='Ism-familiya va guruhni to‘liq kiriting.';return}activeStudent={name,group};saveStudentGroup();savePersonalPractice();begin()});
+  q('itIdentityForm').addEventListener('submit',e=>{e.preventDefault();if(!q('itRulesConsent').disabled&&!q('itRulesConsent').checked){q('itIdentityError').textContent='Testni boshlash uchun qoidalarga rozilik bildiring.';return}const name=q('itName').value.trim(),group=q('itGroup').value.trim();if(name.length<3||!group){q('itIdentityError').textContent='Ism-familiya va guruhni to‘liq kiriting.';return}const g=linkedGroupCatalog().resolve(group);if(!g){q('itIdentityError').textContent='Guruh bazada topilmadi.';return;}const matches=linkedStudentRoster(g.name).filter(s=>linkedGroupKey(s.name)===linkedGroupKey(name));if(matches.length!==1){q('itIdentityError').textContent='Talaba ro‘yxatda aniq topilmadi. Kuratorga murojaat qiling.';return;}q('itName').value=matches[0].name;q('itGroup').value=g.name;activeStudent={name:matches[0].name,group:g.name};saveStudentGroup();savePersonalPractice();begin()});
   q('itTestComment').addEventListener('input',persistExam);
   q('itTestComment').addEventListener('change',()=>{logAttemptAction('Izoh',q('itTestComment').value.trim());persistExam();});
   q('itFinish').onclick=()=>finish(false);
@@ -27743,40 +27656,8 @@ window.addEventListener('message',event=>{
 (function(){
  'use strict';
  function strings(items){return [...new Set(items.map(x=>String(x||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'uz'))}
- window.getIntegratedScheduleGroups=function(){
-  const groups=[];
-  const profiles=Object.values(db.groupStudyProfiles?.[getGroupStudyPeriodKey()]||{});
-  const aliases=new Map();
-  const key=value=>String(value||'').trim().toLocaleLowerCase('uz');
-  for(const profile of profiles){
-   const short=String(profile?.groupShortName||profile?.group||'').trim();
-   if(!short)continue;
-   for(const value of [short,profile.group,profile.groupFullName,profile.fullName]){
-    if(key(value))aliases.set(key(value),short);
-   }
-  }
-  for(const teacher of scopedTeachers()){
-   for(const lesson of teacher.schedule||[]){
-    if(lesson.cancelled)continue;
-    for(const name of lessonGroupList(lesson))groups.push(aliases.get(key(name))||name);
-   }
-  }
-  return strings(groups);
- };
- function dataset(){
-  let store={};try{store=JSON.parse(localStorage.getItem('dispatchDB')||'{}')||{}}catch{}
-  const subs=[],groups=[];
-  for(const item of (Array.isArray(store.subjects)?store.subjects:[]))subs.push(typeof item==='string'?item:item.name);
-  for(const item of (Array.isArray(store.groups)?store.groups:[]))groups.push(typeof item==='string'?item:(item.name||item.code));
-  for(const teacher of (Array.isArray(store.teachers)?store.teachers:[])){
-   for(const lesson of (Array.isArray(teacher.lessons)?teacher.lessons:[])){
-    subs.push(lesson.subject);groups.push(lesson.group);
-    for(const group of (lesson.additionalGroups||[]))groups.push(group);
-   }
-  }
-  try{for(const r of JSON.parse(localStorage.getItem('integratedStudentTestResults_v1')||'[]')){subs.push(r.subject);groups.push(r.group)}}catch{}
-  return {subjects:strings(subs),groups:strings(groups)};
- }
+ window.getIntegratedScheduleGroups=function(){return linkedGroupNames();};
+ function dataset(){return {subjects:window.masterScheduleSubjects(),groups:linkedGroupNames()};}
  function fill(node,items){if(node)node.replaceChildren(...items.map(x=>new Option(x,x)))}
  function update(){
   const d=dataset();fill(document.getElementById('itGroupOptions'),window.getIntegratedScheduleGroups());
@@ -28617,19 +28498,19 @@ function setFilterHeader(html,fields){
 }
 function filterResult(count,total){$('cmFilterCount').textContent='Ko‘rsatilgan: '+count+' / '+total;$('cmFilterReset').disabled=!$('cmSearch').value&&!Object.values(currentFilters()).some(Boolean);}
 
-const editable=()=>typeof roleCanEdit==='function'&&roleCanEdit();
+const editable=()=>typeof roleCanEdit==='function'&&roleCanEdit()&&(!$('cmYearFilter')?.value||activeYear()===year());
 const canView=()=>['superadmin','admin','mudiri','teacher','oqituvchi','o‘qituvchi'].includes(String(db.currentUser?.role||''));
 const teacherList=()=>typeof scopedTeachers==='function'?scopedTeachers():db.teachers||[];
 const teacher=id=>teacherList().find(t=>String(t.id)===String(id));
 const teacherName=t=>uz(t?(t.name||t.fullName||t.short||'—'):'—');
 const teacherPhone=t=>String(t?.phone||t?.telephone||t?.mobile||t?.tel||'');
-const contactPhone=(t,a)=>String((t&&db.curatorPhones?.[String(t.id)])??a?.phone??teacherPhone(t));
+const contactPhone=(t,a)=>String(t?((t.phone!==undefined&&t.phone!==null)?t.phone:(teacherPhone(t)||db.curatorPhones?.[String(t.id)]||a?.phone||'')):'');
 const year=()=>String(db.settings?.academicYear||new Date().getFullYear()+'/'+(new Date().getFullYear()+1));
 function assignments(){return Array.isArray(db.curatorAssignments)?db.curatorAssignments:[];}
 function activeYear(){return $('cmYearFilter')?.value||year();}
-function assignment(group){return assignments().find(x=>norm(x.group)===norm(group)&&x.year===activeYear());}
+function assignment(group){const matches=assignments().filter(x=>norm(x.group)===norm(group)&&x.year===activeYear());return matches.length===1?matches[0]:null;}
 function rowsArray(value){return Array.isArray(value)?value:[];}
-const groupReserved=['guruh','group','kurator','asosiy kurator','telefon','telefon raqami','phone','talabalar','amallar','amal','qo‘shimcha mas’ul','qoshimcha masul','o‘quv yili','oquv yili','boshlanish sanasi','izoh','№'].map(norm);
+const groupReserved=['group size','student count','telefon nomeri','phone number','guruh','group','kurator','asosiy kurator','telefon','telefon raqami','phone','talabalar','talabalar soni','amallar','amal','qo‘shimcha mas’ul','qoshimcha masul','o‘quv yili','oquv yili','boshlanish sanasi','izoh','№'].map(norm);
 function groupColumns(y=activeYear(),source=db.curatorGroupColumns){return rowsArray(source).filter(c=>c.year===y);}
 function groupCell(group,columnId,y=activeYear(),source=db.curatorGroupCellValues){return rowsArray(source).find(c=>c.year===y&&norm(c.group)===norm(group)&&c.columnId===columnId);}
 function addGroupColumn(label,y=activeYear(),source=rowsArray(db.curatorGroupColumns)){
@@ -28644,30 +28525,10 @@ function putGroupCell(group,columnId,value,y=activeYear(),values=rowsArray(db.cu
  const record={id:index>=0?values[index].id:'gcell-'+encodeURIComponent(JSON.stringify([y,norm(group),columnId])),year:y,group,columnId,value:String(value).slice(0,2000),updatedBy:String(db.currentUser?.name||'Foydalanuvchi'),updatedAt:new Date().toISOString()};
  if(index>=0)values[index]=record;else values.push(record);return record;
 }
-function roster(group){
- const records=[...rowsArray(db.students),...rowsArray(db.studentRecords),...rowsArray(db.curatorStudents)];
- for(const g of rowsArray(db.groups))if(g&&typeof g==='object')for(const st of rowsArray(g.students))records.push({...st,group:st.group||g.name||g.group||g.title||g.code});
- const map=new Map();
- for(const s of records){if(!s||typeof s!=='object')continue;
-  const name=String(s.fullName||s.name||s.fio||[s.lastName,s.firstName,s.middleName].filter(Boolean).join(' ')||'').trim();
-  const g=String(s.group||s.groupName||s.groupCode||'').trim();if(!name||norm(g)!==norm(group))continue;
-  const key=norm(name);const phone=String(s.phone||s.phoneNumber||s.telephone||s.mobile||s.tel||'').trim();
-  const old=map.get(key);map.set(key,{id:s.id||key,name,group:g,phone:phone||old?.phone||'',local:rowsArray(db.curatorStudents).includes(s)});
- }
- return [...map.values()].filter(student=>!rowsArray(db.curatorHiddenStudents).some(item=>norm(item.group)===norm(group)&&item.studentKey===norm(student.name))).sort((a,b)=>a.name.localeCompare(b.name,'uz'));
-}
-function groupList(){
- const map=new Map();
- function add(name,size=0){name=String(name||'').trim();if(!name)return;const old=map.get(norm(name));map.set(norm(name),{name,size:Math.max(Number(size)||0,old?.size||0)});}
- for(const g of rowsArray(db.groups))add(typeof g==='string'?g:g?.name||g?.group||g?.title||g?.code,g?.size||g?.studentCount||g?.groupSize);
- for(const t of teacherList())for(const l of rowsArray(t.schedule)){add(l.group,l.groupSize);for(const g of rowsArray(l.additionalGroups))add(g,l.groupSize);}
- const walk=(obj,depth=0)=>{if(!obj||typeof obj!=='object'||depth>4)return;if(obj.group)add(obj.group,obj.groupSize);else for(const v of Object.values(obj))walk(v,depth+1);};walk(db.groupStudyProfiles);
- for(const a of assignments())add(a.group);
- for(const st of [...rowsArray(db.students),...rowsArray(db.studentRecords),...rowsArray(db.curatorStudents)])add(st.group||st.groupName||st.groupCode);
- return [...map.values()].sort((a,b)=>a.name.localeCompare(b.name,'uz',{numeric:true}));
-}
+function roster(group){return linkedStudentRoster(group,activeYear());}
+function groupList(){return linkedGroupCatalog(activeYear()).groups;}
 function allowedGroups(){
- const list=groupList();if(editable())return list;
+ const list=groupList();if(typeof roleCanEdit==='function'&&roleCanEdit())return list;
  const u=db.currentUser||{},ids=teacherList().filter(t=>String(t.id)===String(u.teacherId||u.id)||norm(t.name)===norm(u.name)).map(t=>String(t.id));
  return list.filter(g=>{const a=assignment(g.name);return a&&(ids.includes(String(a.teacherId))||ids.includes(String(a.additionalTeacherId)));});
 }
@@ -28710,16 +28571,18 @@ function mount(){if($('curatorModal'))return;
 }
 function storeAssignment(data,target=assignments()){
  if(!editable())throw Error('Tahrirlash huquqi yo‘q.');
- const g=groupList().find(g=>norm(g.name)===norm(data.group)),t=teacher(data.teacherId);
+ const g=linkedGroupCatalog(data.year).resolve(data.group),t=teacher(data.teacherId);
  if(!g)throw Error('Guruh bazadan topilmadi.');if(!t)throw Error('Kuratorni ro‘yxatdan tanlang.');if(data.additionalTeacherId&&!teacher(data.additionalTeacherId))throw Error('Qo‘shimcha mas’ul topilmadi.');
  if(data.additionalTeacherId&&String(data.additionalTeacherId)===String(data.teacherId))throw Error('Asosiy va qo‘shimcha mas’ul boshqa o‘qituvchi bo‘lsin.');
  if(!/^\d{4}\/\d{4}$/.test(data.year)||Number(data.year.slice(5))!==Number(data.year.slice(0,4))+1)throw Error('O‘quv yilini 2026/2027 shaklida kiriting.');
  if(!/^\d{4}-\d{2}-\d{2}$/.test(data.start)||!Number.isFinite(Date.parse(data.start)))throw Error('Boshlanish sanasini kiriting.');
+ if(target.filter(a=>norm(a.group)===norm(g.name)&&a.year===data.year).length>1)throw Error('Bu guruhda bir nechta biriktirish mavjud. Avval nomuvofiqlikni bartaraf eting.');
  const index=target.findIndex(a=>norm(a.group)===norm(g.name)&&a.year===data.year),record={...data,group:g.name,id:index>=0?target[index].id:'cur-'+Date.now()+'-'+Math.random().toString(36).slice(2,8),updatedAt:new Date().toISOString()};
  if(index>=0)target[index]=record;else target.push(record);return target;
 }
-function refreshYearOptions(selected){const values=[...new Set([year(),...assignments().map(a=>a.year),...rowsArray(db.curatorGroupColumns).map(c=>c.year),selected].filter(Boolean))].sort().reverse();$('cmYearFilter').innerHTML=values.map(v=>option(v,v,selected||year())).join('');}
+function refreshYearOptions(selected){const values=[...new Set([year(),...Object.keys(db.groupStudyProfiles||{}).map(k=>k.split('||')[0]),...Object.keys(db.semesterSchedules||{}).map(k=>k.split('||')[0]),...assignments().map(a=>a.year),...rowsArray(db.curatorGroupColumns).map(c=>c.year),selected].filter(Boolean))].sort().reverse();$('cmYearFilter').innerHTML=values.map(v=>option(v,v,selected||year())).join('');}
 function render(){
+ let notice=$('cmLinkedNotice');if(!notice){notice=document.createElement('button');notice.type='button';notice.id='cmLinkedNotice';notice.className='cm-btn';notice.style.cssText='width:100%;font-size:12px;white-space:normal;text-align:left';$('cmYearFilter').after(notice);}notice.hidden=!(typeof roleCanEdit==='function'&&roleCanEdit());if(!notice.hidden)linkedGroupNotice(notice,activeYear());
  const list=allowedGroups(),assigned=list.filter(g=>assignment(g.name)&&teacher(assignment(g.name).teacherId)),curators=new Set(assigned.map(g=>assignment(g.name).teacherId));
  $('cmSummary').innerHTML=[['Jami guruhlar',list.length,'groups'],['Kuratorlar',curators.size,'curators'],['Biriktirilgan',assigned.length,'assigned'],['Biriktirilmagan',list.length-assigned.length,'unassigned']].map(([title,count,key])=>'<button type="button" class="cm-stat" data-cm-summary="'+key+'" aria-pressed="'+String(view===key)+'">'+title+'<strong>'+count+'</strong></button>').join('');
  $('cmLayout').classList.add('cm-readonly');$('cmImport').hidden=!editable();$('cmGroupColumnForm').hidden=!editable();renderTable();
@@ -28731,7 +28594,7 @@ function renderTable(){
  $('cmSummary').querySelectorAll('[data-cm-summary]').forEach(card=>card.setAttribute('aria-pressed',String(card.dataset.cmSummary===view)));
  if(view==='teachers'||view==='curators'){
   setFilterHeader('<tr><th>Kurator</th><th>Telefon</th><th>Guruhlar</th><th>Talabalar</th></tr>',[['curator','Kurator'],['phone','Telefon'],['groups','Guruhlar'],['students','Talabalar soni',true]]);
-  const base=teacherList().filter(t=>view!=='curators'||groups.some(g=>{const a=assignment(g.name);return a&&String(a.teacherId)===String(t.id);})).map(t=>{const gs=groups.filter(g=>{const a=assignment(g.name);return a&&(String(a.teacherId)===String(t.id)||String(a.additionalTeacherId)===String(t.id));});return {t,gs,phone:contactPhone(t),count:gs.reduce((sum,g)=>sum+roster(g.name).length,0),names:gs.map(g=>g.name).join(', ')};});
+  const base=teacherList().filter(t=>view!=='curators'||groups.some(g=>{const a=assignment(g.name);return a&&String(a.teacherId)===String(t.id);})).map(t=>{const gs=groups.filter(g=>{const a=assignment(g.name);return a&&(String(a.teacherId)===String(t.id)||String(a.additionalTeacherId)===String(t.id));});return {t,gs,phone:contactPhone(t),count:gs.reduce((sum,g)=>sum+Number(g.size||0),0),names:gs.map(g=>g.name).join(', ')};});
   const items=base.filter(({t,gs,phone,count,names})=>(!search||norm(teacherName(t)+' '+phone+' '+names).includes(search))&&filterMatch('curator',teacherName(t))&&filterMatch('phone',phone)&&filterMatch('groups',gs.length+' '+names)&&filterMatch('students',count,true));
   filterResult(items.length,base.length);
   $('cmTableBody').innerHTML=items.map(({t,gs,phone,count,names})=>'<tr><td>'+esc(teacherName(t))+'</td><td>'+esc(phone||'—')+'</td><td><button class="cm-link" data-teacher="'+esc(t.id)+'">'+gs.length+' ta guruh</button><div class="cm-note">'+esc(names)+'</div></td><td>'+count+'</td></tr>').join('')||emptyRow(4);return;
@@ -28740,16 +28603,16 @@ function renderTable(){
  if(view==='unassigned')groups=groups.filter(g=>!assignment(g.name)||!teacher(assignment(g.name).teacherId));
  if(selectedTeacher)groups=groups.filter(g=>{const a=assignment(g.name);return a&&(String(a.teacherId)===selectedTeacher||String(a.additionalTeacherId)===selectedTeacher);});
  const total=groups.length;
- groups=groups.filter(g=>{const a=assignment(g.name),t=teacher(a?.teacherId),name=t?teacherName(t):'',phone=contactPhone(t,a),count=roster(g.name).length;return (!search||norm(g.name+' '+name+' '+phone+' '+teacherName(teacher(a?.additionalTeacherId))+' '+columns.map(c=>groupCell(g.name,c.id)?.value||'').join(' ')).includes(search))&&filterMatch('group',g.name)&&filterMatch('curator',name)&&filterMatch('phone',phone)&&filterMatch('students',count,true)&&columns.every(c=>filterMatch('extra:'+c.id,groupCell(g.name,c.id)?.value||''));});
+ groups=groups.filter(g=>{const a=assignment(g.name),t=teacher(a?.teacherId),name=t?teacherName(t):'',phone=contactPhone(t,a),count=Number(g.size||0);return (!search||norm(g.name+' '+name+' '+phone+' '+teacherName(teacher(a?.additionalTeacherId))+' '+columns.map(c=>groupCell(g.name,c.id)?.value||'').join(' ')).includes(search))&&filterMatch('group',g.name)&&filterMatch('curator',name)&&filterMatch('phone',phone)&&filterMatch('students',count,true)&&columns.every(c=>filterMatch('extra:'+c.id,groupCell(g.name,c.id)?.value||''));});
  filterResult(groups.length,total);
  setFilterHeader('<tr><th>Guruh</th><th>Kurator</th><th>Telefon</th><th>Talabalar</th>'+columns.map(c=>'<th class="cm-group-extra-head">'+esc(uz(c.label))+(editable()?' <button type="button" class="cm-column-remove" data-group-column-remove="'+esc(c.id)+'" aria-label="Ustunni olib tashlash" title="Ustunni olib tashlash">×</button>':'')+'</th>').join('')+(editable()?'<th class="cm-group-actions-head">Amallar</th>':'')+'</tr>',[['group','Guruh'],['curator','Kurator'],['phone','Telefon'],['students','Talabalar soni',true],...columns.map(c=>['extra:'+c.id,c.label])]);
  const choices='<datalist id="cmCuratorNames">'+teacherList().map(t=>option(teacherName(t),teacherName(t),'')).join('')+'</datalist>';
  $('cmTeacherFocus').insertAdjacentHTML('beforeend',choices);
  $('cmTableBody').innerHTML=groups.map(g=>{
-  const a=assignment(g.name),t=teacher(a?.teacherId),count=roster(g.name).length;
+  const a=assignment(g.name),t=teacher(a?.teacherId),count=Number(g.size||0);
   const name=editable()?'<input data-curator-input list="cmCuratorNames" value="'+esc(t?teacherName(t):'')+'" placeholder="Kuratorni yozing yoki tanlang" aria-label="'+esc(g.name)+' kuratori" autocomplete="off">':esc(teacherName(t));
-  const phone=editable()?'<input data-curator-phone type="tel" value="'+esc(contactPhone(t,a))+'" placeholder="+998…" aria-label="'+esc(g.name)+' kurator telefoni" maxlength="30">':esc(contactPhone(t,a)||'—');
-  return '<tr data-curator-group="'+esc(g.name)+'"><td>'+esc(g.name)+'</td><td>'+name+'</td><td>'+phone+'</td><td><button class="cm-link cm-student-count '+(count>0?'cm-count-present':'cm-count-empty')+'" data-students="'+esc(g.name)+'">'+count+' ta</button>'+'</td>'+columns.map(c=>{const record=groupCell(g.name,c.id),title=record?record.updatedBy+' · '+new Date(record.updatedAt).toLocaleString('uz-UZ'):'';return '<td class="cm-group-extra-cell">'+(editable()?'<input class="cm-group-extra-input" data-group-cell="'+esc(c.id)+'" value="'+esc(record?.value||'')+'" title="'+esc(title)+'" aria-label="'+esc(uz(g.name+' — '+c.label))+'" maxlength="2000" placeholder="Kiriting…">':esc(record?.value||'—'))+'</td>';}).join('')+(editable()?'<td><div class="cm-row-actions"><button class="cm-btn cm-primary" data-row-save="'+esc(g.name)+'">Saqlash</button>'+' <button class="cm-btn cm-red" data-row-clear="'+esc(g.name)+'" aria-label="Kurator maydonini tozalash" title="Tozalash">×</button>'+'</div></td>':'')+'</tr>';
+  const phone='<span title="O‘qituvchi ma’lumotlaridan avtomatik">'+esc(contactPhone(t,a)||'—')+'</span>';
+  return '<tr data-curator-group="'+esc(g.name)+'"><td>'+esc(g.name)+'</td><td>'+name+'</td><td>'+phone+'</td><td><button class="cm-link cm-student-count '+(count>0?'cm-count-present':'cm-count-empty')+'" data-students="'+esc(g.name)+'" title="'+esc('Ro‘yxatdagi talabalar: '+roster(g.name).length+' ta; umumiy son: '+count+' ta')+'">'+count+' ta</button>'+'</td>'+columns.map(c=>{const record=groupCell(g.name,c.id),title=record?record.updatedBy+' · '+new Date(record.updatedAt).toLocaleString('uz-UZ'):'';return '<td class="cm-group-extra-cell">'+(editable()?'<input class="cm-group-extra-input" data-group-cell="'+esc(c.id)+'" value="'+esc(record?.value||'')+'" title="'+esc(title)+'" aria-label="'+esc(uz(g.name+' — '+c.label))+'" maxlength="2000" placeholder="Kiriting…">':esc(record?.value||'—'))+'</td>';}).join('')+(editable()?'<td><div class="cm-row-actions"><button class="cm-btn cm-primary" data-row-save="'+esc(g.name)+'">Saqlash</button>'+' <button class="cm-btn cm-red" data-row-clear="'+esc(g.name)+'" aria-label="Kurator maydonini tozalash" title="Tozalash">×</button>'+'</div></td>':'')+'</tr>';
  }).join('')||emptyRow((editable()?5:4)+columns.length);
 
 }
@@ -28760,17 +28623,17 @@ function tableClick(e){const b=e.target.closest('button');if(!b)return;
  if(b.dataset.teacher){selectedTeacher=b.dataset.teacher;view='groups';cmFilterState.delete(JSON.stringify([activeYear(),view]));$('cmSearch').value='';renderTable();return;}
  if(b.dataset.rowSave&&editable()){
   pulseCuratorSave(b);
-  const row=b.closest('tr'),name=row.querySelector('[data-curator-input]').value.trim(),phone=row.querySelector('[data-curator-phone]').value.trim();
+  const row=b.closest('tr'),name=row.querySelector('[data-curator-input]').value.trim();
   const matches=teacherList().filter(t=>norm(teacherName(t))===norm(name));
   if(matches.length!==1){message(matches.length?'Bu ismda bir nechta o‘qituvchi bor. O‘qituvchi ma’lumotlarini aniqlashtiring.':'Kuratorni mavjud o‘qituvchilar ro‘yxatidan tanlang.',true);return;}
-  try{const old=assignment(b.dataset.rowSave);storeAssignment({group:b.dataset.rowSave,teacherId:String(matches[0].id),additionalTeacherId:old?.additionalTeacherId===String(matches[0].id)?'':old?.additionalTeacherId||'',year:activeYear(),start:old?.start||new Date().toISOString().slice(0,10),note:old?.note||'',phone});
-   if(!db.curatorPhones||typeof db.curatorPhones!=='object')db.curatorPhones={};db.curatorPhones[String(matches[0].id)]=phone;persist();render();message('Kurator va telefon raqami saqlandi.');const saved=[...$('cmTableBody').querySelectorAll('[data-row-save]')].find(button=>button.dataset.rowSave===b.dataset.rowSave);pulseCuratorSave(saved);
+  try{const old=assignment(b.dataset.rowSave);storeAssignment({group:b.dataset.rowSave,teacherId:String(matches[0].id),additionalTeacherId:old?.additionalTeacherId===String(matches[0].id)?'':old?.additionalTeacherId||'',year:activeYear(),start:old?.start||new Date().toISOString().slice(0,10),note:old?.note||'',phone:teacherPhone(matches[0])});
+   persist();render();message('Kurator biriktirildi. Telefon o‘qituvchi kartasidan olindi.');const saved=[...$('cmTableBody').querySelectorAll('[data-row-save]')].find(button=>button.dataset.rowSave===b.dataset.rowSave);pulseCuratorSave(saved);
   }catch(error){message(error.message,true);}return;
  }
  if(b.dataset.rowClear&&editable()){
   const group=b.dataset.rowClear,record=assignment(group);
   if(record){if(!confirm('Shu guruhning kurator biriktirishini o‘chirasizmi?'))return;db.curatorAssignments=assignments().filter(a=>String(a.id)!==String(record.id));persist();render();message('Kurator biriktirishi olib tashlandi.');}
-  else{const row=b.closest('tr');row.querySelector('[data-curator-input]').value='';row.querySelector('[data-curator-phone]').value='';}
+  else{const row=b.closest('tr');row.querySelector('[data-curator-input]').value='';}
  }
 
 }
@@ -28791,22 +28654,23 @@ function openHelp(content){
  popup.querySelector('.cm-help-scroll').innerHTML=content;popup.hidden=false;popup.querySelector('.cm-help-scroll').scrollTop=0;popup.querySelector('.cm-help-close').focus({preventScroll:true});
 }
 function detail(title,body){$('cmDetailTitle').textContent=title;$('cmDetailBody').innerHTML=body;$('cmDetail').hidden=false;$('cmDetailBody').scrollTop=0;}
-function studentColumns(group){return rowsArray(db.curatorStudentColumns).filter(column=>norm(column.group)===norm(group));}
-function studentCell(group,name,columnId){return rowsArray(db.curatorStudentCellValues).find(cell=>norm(cell.group)===norm(group)&&cell.studentKey===norm(name)&&cell.columnId===columnId);}
+function studentYearMatches(r){return String(r.year||r.academicYear||year())===activeYear();}
+function studentColumns(group){return rowsArray(db.curatorStudentColumns).filter(column=>studentYearMatches(column)&&norm(column.group)===norm(group));}
+function studentCell(group,name,columnId){return rowsArray(db.curatorStudentCellValues).find(cell=>studentYearMatches(cell)&&norm(cell.group)===norm(group)&&cell.studentKey===norm(name)&&cell.columnId===columnId);}
 function putStudentCell(group,name,columnId,value){
  if(!editable())throw Error('Tahrirlash huquqi yo‘q.');
- const values=rowsArray(db.curatorStudentCellValues),key=norm(name),index=values.findIndex(cell=>norm(cell.group)===norm(group)&&cell.studentKey===key&&cell.columnId===columnId);
- const record={id:index>=0?values[index].id:'cell-'+encodeURIComponent(JSON.stringify([norm(group),key,columnId])),group,studentKey:key,columnId,value:String(value).slice(0,2000),updatedBy:String(db.currentUser?.name||'Foydalanuvchi'),updatedAt:new Date().toISOString()};
+ const values=rowsArray(db.curatorStudentCellValues),key=norm(name),index=values.findIndex(cell=>studentYearMatches(cell)&&norm(cell.group)===norm(group)&&cell.studentKey===key&&cell.columnId===columnId);
+ const record={id:index>=0?values[index].id:'cell-'+encodeURIComponent(JSON.stringify([activeYear(),norm(group),key,columnId])),year:activeYear(),group,studentKey:key,columnId,value:String(value).slice(0,2000),updatedBy:String(db.currentUser?.name||'Foydalanuvchi'),updatedAt:new Date().toISOString()};
  if(index>=0)values[index]=record;else values.push(record);db.curatorStudentCellValues=values;
 }
-function restoreRosterStudent(group,name){db.curatorHiddenStudents=rowsArray(db.curatorHiddenStudents).filter(item=>!(norm(item.group)===norm(group)&&item.studentKey===norm(name)));}
+function restoreRosterStudent(group,name){db.curatorHiddenStudents=rowsArray(db.curatorHiddenStudents).filter(item=>!(studentYearMatches(item)&&norm(item.group)===norm(group)&&item.studentKey===norm(name)));}
 function addStudentColumn(group,label){
  if(!editable())throw Error('Tahrirlash huquqi yo‘q.');label=String(label).trim();if(!label||label.length>70)throw Error('Ustun nomini kiriting (70 ta belgigacha).');
- if(['№','ism-familiya','telefon','amal','guruh'].map(norm).includes(norm(label)))throw Error('Bu ustun allaqachon mavjud.');
+ if(['№','no','ism-familiya','ism familiya','f.i.sh.','fio','name','full name','familiya ism','telefon','telefon raqami','phone','phone number','telefon nomeri','amal','guruh','group','guruh nomi'].map(norm).includes(norm(label)))throw Error('Bu ustun allaqachon mavjud.');
  if(studentColumns(group).some(c=>norm(c.label)===norm(label)))throw Error('Bunday ustun mavjud.');
- const column={id:'column-'+Date.now()+'-'+Math.random().toString(36).slice(2,8),group,label,createdBy:String(db.currentUser?.name||''),createdAt:new Date().toISOString()};db.curatorStudentColumns=[...rowsArray(db.curatorStudentColumns),column];return column;
+ const column={id:'column-'+Date.now()+'-'+Math.random().toString(36).slice(2,8),year:activeYear(),group,label,createdBy:String(db.currentUser?.name||''),createdAt:new Date().toISOString()};db.curatorStudentColumns=[...rowsArray(db.curatorStudentColumns),column];return column;
 }
-function openRoster(group){
+function openRoster(group){if(!allowedGroups().some(g=>norm(g.name)===norm(group))){message('Guruh tanlangan davrda topilmadi.',true);return;}
  if(!allowedGroups().some(g=>norm(g.name)===norm(group)))return;
  rosterGroup=group;editingStudent='';rosterSearch='';
  detail(group+' — talabalar',`<div class="cm-card">
@@ -28819,12 +28683,12 @@ function openRoster(group){
  const searchLabel=document.createElement('label');searchLabel.className='cm-roster-search-label';searchLabel.textContent='Qidiruv';searchLabel.append($('cmRosterSearch'));
  const columnForm=$('cmColumnForm');columnForm.before(toolsRow);toolsRow.append(searchLabel,columnForm);
  $('cmStudentForm').onsubmit=e=>{e.preventDefault();if(!editable())return;const name=$('cmStudentName').value.trim(),phone=$('cmStudentPhone').value.trim();if(name.length<3)return rosterStatus('Ism-familiyani to‘liq kiriting.');
-  const items=rowsArray(db.curatorStudents),index=items.findIndex(s=>norm(s.group)===norm(group)&&norm(s.name)===norm(editingStudent||name));
+  const items=rowsArray(db.curatorStudents),index=items.findIndex(s=>studentYearMatches(s)&&norm(s.group)===norm(group)&&norm(s.name)===norm(editingStudent||name));
   if(editingStudent&&norm(editingStudent)!==norm(name)&&roster(group).some(s=>norm(s.name)===norm(name)))return rosterStatus('Bu talaba ro‘yxatda bor.');
-  const record={id:index>=0?items[index].id:'cs-'+Date.now()+'-'+Math.random().toString(36).slice(2,7),group,name,phone};
+  const record={id:index>=0?items[index].id:'cs-'+Date.now()+'-'+Math.random().toString(36).slice(2,7),year:activeYear(),group,name,phone};
   if(editingStudent&&norm(editingStudent)!==norm(name)){
-   db.curatorHiddenStudents=[...rowsArray(db.curatorHiddenStudents),{id:'hidden-'+encodeURIComponent(JSON.stringify([norm(group),norm(editingStudent)])),group,studentKey:norm(editingStudent)}];
-   for(const cell of rowsArray(db.curatorStudentCellValues))if(norm(cell.group)===norm(group)&&cell.studentKey===norm(editingStudent))cell.studentKey=norm(name);
+   db.curatorHiddenStudents=[...rowsArray(db.curatorHiddenStudents),{id:'hidden-'+encodeURIComponent(JSON.stringify([activeYear(),norm(group),norm(editingStudent)])),year:activeYear(),group,studentKey:norm(editingStudent)}];
+   for(const cell of rowsArray(db.curatorStudentCellValues))if(studentYearMatches(cell)&&norm(cell.group)===norm(group)&&cell.studentKey===norm(editingStudent))cell.studentKey=norm(name);
   }
   if(index>=0)items[index]=record;else items.push(record);db.curatorStudents=items;restoreRosterStudent(group,name);persist();editingStudent='';$('cmStudentForm').reset();renderRoster();renderTable();rosterStatus('Talaba ma’lumoti saqlandi.');};
  $('cmColumnForm').onsubmit=e=>{e.preventDefault();try{const column=addStudentColumn(group,$('cmColumnName').value);persist();$('cmColumnForm').reset();renderRoster();
@@ -28854,8 +28718,8 @@ function openRoster(group){
   const remove=e.target.closest('[data-student-remove]');
   if(remove&&editable()){
    const name=remove.dataset.studentRemove;if(!confirm('Shu talabani guruh ro‘yxatidan olib tashlaysizmi?'))return;
-   const id='hidden-'+encodeURIComponent(JSON.stringify([norm(group),norm(name)]));
-   db.curatorHiddenStudents=[...rowsArray(db.curatorHiddenStudents).filter(item=>item.id!==id),{id,group,studentKey:norm(name),updatedBy:db.currentUser?.name||'',updatedAt:new Date().toISOString()}];persist();renderRoster();renderTable();rosterStatus('Talaba guruh ro‘yxatidan olib tashlandi.');return;
+   const id='hidden-'+encodeURIComponent(JSON.stringify([activeYear(),norm(group),norm(name)]));
+   db.curatorHiddenStudents=[...rowsArray(db.curatorHiddenStudents).filter(item=>item.id!==id),{id,year:activeYear(),group,studentKey:norm(name),updatedBy:db.currentUser?.name||'',updatedAt:new Date().toISOString()}];persist();renderRoster();renderTable();rosterStatus('Talaba guruh ro‘yxatidan olib tashlandi.');return;
   }
   const b=e.target.closest('[data-student-name]');if(!b||!editable())return;const student=roster(group).find(s=>norm(s.name)===norm(b.dataset.studentName));if(student){editingStudent=student.name;$('cmStudentName').value=uz(student.name);$('cmStudentPhone').value=student.phone;$('cmStudentName').focus();}
  };
@@ -28867,7 +28731,7 @@ function openRoster(group){
 }
 function rosterStatus(text){$('cmRosterStatus').textContent=text;}
 function renderRoster(){
- const items=roster(rosterGroup),columns=studentColumns(rosterGroup),shown=items.filter(s=>!rosterSearch||norm(s.name+' '+s.phone+' '+columns.map(column=>studentCell(rosterGroup,s.name,column.id)?.value||'').join(' ')).includes(rosterSearch));
+ const items=roster(rosterGroup),columns=studentColumns(rosterGroup),total=groupList().find(g=>norm(g.name)===norm(rosterGroup))?.size??items.length; $('cmDetailTitle').textContent=rosterGroup+' — talabalar ('+items.length+' / '+total+' ta)';const shown=items.filter(s=>!rosterSearch||norm(s.name+' '+s.phone+' '+columns.map(column=>studentCell(rosterGroup,s.name,column.id)?.value||'').join(' ')).includes(rosterSearch));
 
  const rosterTable=$('cmRosterBody').closest('table');rosterTable.classList.add('cm-roster-fixed-table');rosterTable.style.width=(52+240+190+columns.length*220)+'px';
  $('cmRosterHead').innerHTML='<tr><th>№</th><th>Ism-familiya</th><th>Telefon</th>'+columns.map(column=>'<th>'+esc(uz(column.label))+(editable()?' <button class="cm-column-remove" type="button" data-column-remove="'+esc(column.id)+'" aria-label="Ustunni olib tashlash">×</button>':'')+'</th>').join('')+'</tr>';
@@ -28881,48 +28745,50 @@ function renderRoster(){
 }
 
 function downloadRows(rows,name){if(typeof XLSX==='undefined'){message('Excel kutubxonasi hali yuklanmagan. Birozdan keyin qayta bosing.',true);return;}const wb=XLSX.utils.book_new();const ws=XLSX.utils.aoa_to_sheet(rows.map(row=>row.map(value=>typeof value==='string'?uz(value):value)));ws['!cols']=rows[0].map(()=>({wch:28}));XLSX.utils.book_append_sheet(wb,ws,'Kuratorlik');XLSX.writeFile(wb,name.replace(/[^\w\u0400-\u04ff-]/g,'_')+'.xlsx');}
-function exportAssignments(){const columns=groupColumns();const rows=[['Guruh','Kurator','Telefon','Qo‘shimcha mas’ul','O‘quv yili','Boshlanish sanasi','Izoh',...columns.map(c=>c.label)]];for(const g of allowedGroups()){const a=assignment(g.name);rows.push([g.name,teacherName(teacher(a?.teacherId)),contactPhone(teacher(a?.teacherId),a),a?teacherName(teacher(a.additionalTeacherId)):'',activeYear(),a?.start||'',a?.note||'',...columns.map(c=>groupCell(g.name,c.id)?.value||'')]);}downloadRows(rows,'Kuratorlik_'+activeYear());}
+function exportAssignments(){const columns=groupColumns();const rows=[['Guruh','Kurator','Telefon','Talabalar soni','Qo‘shimcha mas’ul','O‘quv yili','Boshlanish sanasi','Izoh',...columns.map(c=>c.label)]];for(const g of allowedGroups()){const a=assignment(g.name);rows.push([g.name,teacherName(teacher(a?.teacherId)),contactPhone(teacher(a?.teacherId),a),Number(g.size||0),a?teacherName(teacher(a.additionalTeacherId)):'',activeYear(),a?.start||'',a?.note||'',...columns.map(c=>groupCell(g.name,c.id)?.value||'')]);}downloadRows(rows,'Kuratorlik_'+activeYear());}
 async function readSheet(file){if(!file)return [];if(typeof XLSX==='undefined')throw Error('Excel kutubxonasi hali yuklanmagan.');const book=XLSX.read(await file.arrayBuffer(),{type:'array',cellDates:true});const sheet=book.Sheets[book.SheetNames[0]];return XLSX.utils.sheet_to_json(sheet,{defval:'',raw:false});}
 function field(row,names){for(const [key,value] of Object.entries(row))if(names.includes(norm(key)))return String(value??'').trim();return '';}
 async function importAssignments(file){try{
  if(!editable()||!file)return;const importYear=activeYear();const rows=await readSheet(file);if(!editable()||!$('curatorModal').classList.contains('open')||activeYear()!==importYear)throw Error('Import bekor qilindi: o‘quv yili yoki kirish huquqi o‘zgardi.');if(!rows.length)throw Error('Excel faylida ma’lumot yo‘q.');
- const pending=assignments().map(a=>({...a})),columns=rowsArray(db.curatorGroupColumns).map(c=>({...c})),cells=rowsArray(db.curatorGroupCellValues).map(c=>({...c}));
+ const importNotes=[];const pending=assignments().map(a=>({...a})),columns=rowsArray(db.curatorGroupColumns).map(c=>({...c})),cells=rowsArray(db.curatorGroupCellValues).map(c=>({...c}));
  const headers=[...new Set(rows.flatMap(row=>Object.keys(row)))].filter(k=>k.trim()&&!groupReserved.includes(norm(k)));
  for(let i=0;i<rows.length;i++){
   const row=rows[i],group=field(row,['guruh','group']),name=field(row,['kurator','asosiy kurator']),extra=field(row,["qo'shimcha mas'ul",'qoshimcha masul']);
   if(!group&&!name)continue;
   const g=groupList().find(g=>norm(g.name)===norm(group));if(!g)throw Error((i+2)+'-qatorda guruh topilmadi: '+group);
-  const y=field(row,["o'quv yili",'oquv yili'])||activeYear();if(!/^\d{4}\/\d{4}$/.test(y)||Number(y.slice(5))!==Number(y.slice(0,4))+1)throw Error((i+2)+'-qatorda o‘quv yili noto‘g‘ri.');
+  const y=field(row,["o'quv yili",'oquv yili'])||activeYear();if(y!==importYear)throw Error((i+2)+'-qatorda o‘quv yili tanlangan davrga mos emas.');if(!/^\d{4}\/\d{4}$/.test(y)||Number(y.slice(5))!==Number(y.slice(0,4))+1)throw Error((i+2)+'-qatorda o‘quv yili noto‘g‘ri.');
+  const rawCount=field(row,['talabalar soni','talabalar','group size','student count']);if(rawCount!==''&&linkedSyncNumber(rawCount)!==Number(g.size))importNotes.push((i+2)+'-qator: '+g.name+' soni bazadan olindi ('+g.size+').');
   if(name&&name!=='—'){
    const ts=teacherList().filter(t=>norm(teacherName(t))===norm(name)||norm(t.short)===norm(name));if(ts.length!==1)throw Error((i+2)+'-qatorda kurator aniq topilmadi: '+name);
    const extras=extra&&extra!=='—'?teacherList().filter(t=>norm(teacherName(t))===norm(extra)||norm(t.short)===norm(extra)):[];if(extra&&extra!=='—'&&extras.length!==1)throw Error((i+2)+'-qatorda qo‘shimcha mas’ul topilmadi.');
-   storeAssignment({group:g.name,teacherId:String(ts[0].id),additionalTeacherId:extras[0]?String(extras[0].id):'',year:y,start:field(row,['boshlanish sanasi'])||new Date().toISOString().slice(0,10),note:field(row,['izoh']),phone:field(row,['telefon','telefon raqami','phone'])},pending);
+   const importedPhone=field(row,['telefon','telefon raqami','phone']);if(importedPhone&&importedPhone!==teacherPhone(ts[0]))importNotes.push((i+2)+'-qator: telefon o‘qituvchi kartasidan olindi.');
+   storeAssignment({group:g.name,teacherId:String(ts[0].id),additionalTeacherId:extras[0]?String(extras[0].id):'',year:y,start:field(row,['boshlanish sanasi'])||new Date().toISOString().slice(0,10),note:field(row,['izoh']),phone:teacherPhone(ts[0])},pending);
   }
   for(const header of headers){if(!(header in row))continue;const column=groupColumns(y,columns).find(c=>norm(c.label)===norm(header))||addGroupColumn(header,y,columns);putGroupCell(g.name,column.id,row[header],y,cells);}
  }
- db.curatorAssignments=pending;db.curatorGroupColumns=columns;db.curatorGroupCellValues=cells;persist();refreshYearOptions(activeYear());render();message('Excel ma’lumotlari saqlandi.');
+ db.curatorAssignments=pending;db.curatorGroupColumns=columns;db.curatorGroupCellValues=cells;persist();refreshYearOptions(activeYear());render();message('Excel ma’lumotlari saqlandi.'+(importNotes.length?' '+importNotes.length+' ta takroriy qiymat e’tiborga olinmadi.':' '));if(importNotes.length)alert(importNotes.join('\n'));
  }catch(error){message(error.message,true);}finally{if($('cmImportFile'))$('cmImportFile').value='';}}
 async function importStudents(file){
  try{
-  if(!editable()||!file)return;const importGroup=rosterGroup,importInput=$('cmRosterFile');const rows=await readSheet(file);if(!editable()||!importGroup||rosterGroup!==importGroup||$('cmRosterFile')!==importInput||$('cmDetail').hidden||!$('curatorModal').classList.contains('open'))throw Error('Import bekor qilindi: guruh yoki kirish huquqi o‘zgardi.');if(!rows.length)throw Error('Talabalar ro‘yxati bo‘sh.');
+  if(!editable()||!file)return;const importGroup=rosterGroup,importYear=activeYear(),importInput=$('cmRosterFile');const rows=await readSheet(file);if(!editable()||!importGroup||activeYear()!==importYear||rosterGroup!==importGroup||$('cmRosterFile')!==importInput||$('cmDetail').hidden||!$('curatorModal').classList.contains('open'))throw Error('Import bekor qilindi: guruh yoki kirish huquqi o‘zgardi.');if(!rows.length)throw Error('Talabalar ro‘yxati bo‘sh.');
   const pending=rowsArray(db.curatorStudents).map(s=>({...s})),columns=rowsArray(db.curatorStudentColumns).map(c=>({...c})),cells=rowsArray(db.curatorStudentCellValues).map(c=>({...c}));
-  const reserved=['№','no','guruh','group','ism-familiya','ism familiya','f.i.sh.','fio','name','full name','telefon','telefon raqami','phone'].map(norm),extraHeaders=[...new Set(rows.flatMap(row=>Object.keys(row)))].filter(key=>key.trim()&&!reserved.includes(norm(key)));
-  for(const header of extraHeaders)if(!columns.some(c=>norm(c.group)===norm(rosterGroup)&&norm(c.label)===norm(header))){if(header.trim().length>70)throw Error('Ustun nomi juda uzun: '+header);columns.push({id:'column-'+Date.now()+'-'+Math.random().toString(36).slice(2,8),group:rosterGroup,label:header.trim(),createdBy:db.currentUser?.name||'',createdAt:new Date().toISOString()});}
+  const reserved=['№','no','guruh','group','ism-familiya','ism familiya','f.i.sh.','fio','name','full name','familiya ism','telefon','telefon raqami','phone','phone number','telefon nomeri','guruh nomi'].map(norm),extraHeaders=[...new Set(rows.flatMap(row=>Object.keys(row)))].filter(key=>key.trim()&&!reserved.includes(norm(key)));
+  for(const header of extraHeaders)if(!columns.some(c=>studentYearMatches(c)&&norm(c.group)===norm(rosterGroup)&&norm(c.label)===norm(header))){if(header.trim().length>70)throw Error('Ustun nomi juda uzun: '+header);columns.push({id:'column-'+Date.now()+'-'+Math.random().toString(36).slice(2,8),year:activeYear(),group:rosterGroup,label:header.trim(),createdBy:db.currentUser?.name||'',createdAt:new Date().toISOString()});}
   const importedNames=[];
   for(let i=0;i<rows.length;i++){
    const declaredGroup=field(rows[i],['guruh','group']);if(declaredGroup&&norm(declaredGroup)!==norm(importGroup))throw Error((i+2)+'-qatorda boshqa guruh ko‘rsatilgan: '+declaredGroup);
    const name=field(rows[i],['ism-familiya','ism familiya','f.i.sh.','fio','name','full name']),phone=field(rows[i],['telefon','telefon raqami','phone']);if(!name)throw Error((i+2)+'-qatorda Ism-familiya topilmadi.');importedNames.push(name);
-   const index=pending.findIndex(s=>norm(s.group)===norm(rosterGroup)&&norm(s.name)===norm(name)),record={id:index>=0?pending[index].id:'cs-'+Date.now()+'-'+i,group:rosterGroup,name,phone};if(index>=0)pending[index]=record;else pending.push(record);
-   for(const header of extraHeaders){if(!(header in rows[i]))continue;const column=columns.find(c=>norm(c.group)===norm(rosterGroup)&&norm(c.label)===norm(header)),idx=cells.findIndex(cell=>norm(cell.group)===norm(rosterGroup)&&cell.studentKey===norm(name)&&cell.columnId===column.id);const cell={id:idx>=0?cells[idx].id:'cell-'+encodeURIComponent(JSON.stringify([norm(rosterGroup),norm(name),column.id])),group:rosterGroup,studentKey:norm(name),columnId:column.id,value:String(rows[i][header]??'').slice(0,2000),updatedBy:db.currentUser?.name||'',updatedAt:new Date().toISOString()};if(idx>=0)cells[idx]=cell;else cells.push(cell);}
+   const index=pending.findIndex(s=>studentYearMatches(s)&&norm(s.group)===norm(rosterGroup)&&norm(s.name)===norm(name)),record={id:index>=0?pending[index].id:'cs-'+Date.now()+'-'+i,year:activeYear(),group:rosterGroup,name,phone};if(index>=0)pending[index]=record;else pending.push(record);
+   for(const header of extraHeaders){if(!(header in rows[i]))continue;const column=columns.find(c=>studentYearMatches(c)&&norm(c.group)===norm(rosterGroup)&&norm(c.label)===norm(header)),idx=cells.findIndex(cell=>studentYearMatches(cell)&&norm(cell.group)===norm(rosterGroup)&&cell.studentKey===norm(name)&&cell.columnId===column.id);const cell={id:idx>=0?cells[idx].id:'cell-'+encodeURIComponent(JSON.stringify([activeYear(),norm(rosterGroup),norm(name),column.id])),year:activeYear(),group:rosterGroup,studentKey:norm(name),columnId:column.id,value:String(rows[i][header]??'').slice(0,2000),updatedBy:db.currentUser?.name||'',updatedAt:new Date().toISOString()};if(idx>=0)cells[idx]=cell;else cells.push(cell);}
   }
   db.curatorStudents=pending;db.curatorStudentColumns=columns;db.curatorStudentCellValues=cells;for(const name of importedNames)restoreRosterStudent(importGroup,name);persist();renderRoster();renderTable();rosterStatus(rows.length+' ta talaba import qilindi.');
  }catch(error){rosterStatus(error.message);}finally{if($('cmRosterFile'))$('cmRosterFile').value='';}
 }
 
-function open(){if(!canView())return;mount();if(!Array.isArray(db.curatorAssignments))db.curatorAssignments=[];refreshYearOptions(year());$('cmSearch').value='';view='groups';selectedTeacher='';$('cmDetail').hidden=true;if($('cmHelpPopup'))$('cmHelpPopup').hidden=true;render();message('');$('curatorModal').classList.add('open');clearInterval(timer);let signature=JSON.stringify([db.curatorAssignments,db.curatorStudents,teacherList().map(t=>[t.id,t.name,t.phone]),db.curatorPhones,db.curatorStudentColumns,db.curatorStudentCellValues,db.curatorHiddenStudents,db.curatorGroupColumns,db.curatorGroupCellValues]);timer=setInterval(()=>{if(!$('curatorModal')?.classList.contains('open'))return clearInterval(timer);const next=JSON.stringify([db.curatorAssignments,db.curatorStudents,teacherList().map(t=>[t.id,t.name,t.phone]),db.curatorPhones,db.curatorStudentColumns,db.curatorStudentCellValues,db.curatorHiddenStudents,db.curatorGroupColumns,db.curatorGroupCellValues]);if(next!==signature){if($('curatorModal').contains(document.activeElement)&&document.activeElement.matches('input,textarea,select'))return;signature=next;render();if(rosterGroup&&!$('cmDetail').hidden)renderRoster();}},2000);}
+function open(){if(!canView())return;mount();if(!Array.isArray(db.curatorAssignments))db.curatorAssignments=[];refreshYearOptions(year());$('cmSearch').value='';view='groups';selectedTeacher='';$('cmDetail').hidden=true;if($('cmHelpPopup'))$('cmHelpPopup').hidden=true;render();message('');$('curatorModal').classList.add('open');clearInterval(timer);let signature=JSON.stringify([db.settings,db.adminActiveDepartment,db.groups,db.groupStudyProfiles,db.linkedGroupCounts,db.students,db.studentRecords,linkedGroupNames(activeYear()),db.curatorAssignments,db.curatorStudents,teacherList().map(t=>[t.id,t.name,t.phone]),db.curatorPhones,db.curatorStudentColumns,db.curatorStudentCellValues,db.curatorHiddenStudents,db.curatorGroupColumns,db.curatorGroupCellValues]);timer=setInterval(()=>{if(!$('curatorModal')?.classList.contains('open'))return clearInterval(timer);const next=JSON.stringify([db.settings,db.adminActiveDepartment,db.groups,db.groupStudyProfiles,db.linkedGroupCounts,db.students,db.studentRecords,linkedGroupNames(activeYear()),db.curatorAssignments,db.curatorStudents,teacherList().map(t=>[t.id,t.name,t.phone]),db.curatorPhones,db.curatorStudentColumns,db.curatorStudentCellValues,db.curatorHiddenStudents,db.curatorGroupColumns,db.curatorGroupCellValues]);if(next!==signature){if($('curatorModal').contains(document.activeElement)&&document.activeElement.matches('input,textarea,select'))return;signature=next;render();if(rosterGroup&&!$('cmDetail').hidden){if(allowedGroups().some(g=>norm(g.name)===norm(rosterGroup)))renderRoster();else{$('cmDetailClose').click();message('Guruh tanlangan davrda mavjud emas. Bog‘lanishni tekshiring.',true);}}}},2000);}
 function install(){const parent=$('hemisGroupManage')||document.querySelector('.hemis-sidebar');if(!parent||$('curatorSidebarBtn'))return;const b=document.createElement('button');b.type='button';b.id='curatorSidebarBtn';b.className='hemis-side-link';b.innerHTML='<span class="menu-icon">♙</span><span class="menu-text">Kuratorlik</span><span class="menu-arrow">‹</span>';b.onclick=open;parent.append(b);b.hidden=!canView();}
 function boot(){install();if(typeof applyRoleUI==='function'){const base=applyRoleUI;applyRoleUI=function(){base.apply(this,arguments);install();const b=$('curatorSidebarBtn');if(b)b.hidden=!canView();};}setTimeout(install,500);}
-window.openCuratorModule=open;
+window.openCuratorModule=open;window.refreshCuratorLinkedCounts=()=>{if($('curatorModal')?.classList.contains('open')&&$('cmDetail')?.hidden&&!$('curatorModal').contains(document.activeElement?.matches('input,select,textarea')?document.activeElement:null))render();};
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot);else boot();
 })();
 </script>
@@ -29894,3 +29760,17 @@ html body #curatorModal #cmTableHead input.cm-header-filter{display:block!import
 html body #curatorModal #cmTableHead input.cm-header-filter:focus{border-color:#338bb5!important;outline:1px solid #338bb5!important}
 html body #curatorModal #cmTableHead input.cm-header-filter:not(:placeholder-shown){background:#f1faff!important;border-color:#338bb5!important}
 </style>
+
+<script id="single-source-authority-final">
+function masterManagerTeachers(department){return [...new Map([...linkedSyncArray(db.teachers),...Object.values(db.departmentWorkspaces||{}).flatMap(w=>linkedSyncArray(w.teachers))].filter(t=>t.department===department).map(t=>[String(t.id),t])).values()];}
+window.masterScheduleSubjects=function(){return [...new Set(linkedSyncArray(db.teachers).flatMap(t=>linkedSyncArray(t.schedule)).filter(l=>!l.cancelled).map(l=>String(l.subject||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'uz'));};
+(function(){
+ const previous=validateLesson;validateLesson=function(l,teacherId,editingLessonId){const error=masterLessonInput(l);if(error)return {errs:[error],warns:[]};return previous.call(this,l,teacherId,editingLessonId);};
+ const managerRefresh=()=>{const el=document.getElementById('masterManagerNames'),dep=document.getElementById('managerDepartment');if(el&&dep)el.replaceChildren(...masterManagerTeachers(dep.value).map(t=>new Option(t.name,t.name)));};
+ document.addEventListener('focusin',e=>{if(e.target.id==='managerName')managerRefresh();if(e.target.id==='itName'||e.target.id==='itGroup'){const input=document.getElementById('itName');if(!input)return;let list=document.getElementById('masterStudentNames');if(!list){list=document.createElement('datalist');list.id='masterStudentNames';input.after(list);input.setAttribute('list',list.id);}const group=document.getElementById('itGroup')?.value;const g=linkedGroupCatalog().resolve(group);list.replaceChildren(...(g?linkedStudentRoster(g.name):[]).map(t=>new Option(t.name,t.name)));}});
+ document.addEventListener('change',e=>{if(e.target.id==='managerDepartment')managerRefresh();});
+})();
+</script>
+
+<style id="cloud-reliability-status-style">#cloudReliabilityStatus{position:fixed;bottom:6px;left:12px;z-index:8000;max-width:min(500px,95vw);font:600 12px/1.4 Arial,sans-serif;padding:6px 10px;border:1px solid #d6b972;background:#fff8e6;color:#805415;border-radius:6px;box-shadow:0 2px 6px #0001}#cloudReliabilityStatus[data-kind=error]{background:#fff1f0;border-color:#f0a8a2;color:#a3261b}#cloudReliabilityStatus[hidden]{display:none!important}</style>
+<script id="cloud-reliability-status-script">(function(){const el=document.createElement('button');el.id='cloudReliabilityStatus';el.type='button';el.hidden=true;el.setAttribute('aria-live','polite');el.onclick=()=>{if(!cloudReady){initCloudSync();return;}if(!cloudUnsubscribe&&!cloudDirty){cloudInitStarted=false;initCloudSync();return;}if(cloudDirty){cloudRetryCount=0;clearTimeout(cloudSaveTimer);flushCloudSave();}else{cloudRemotePending=Math.max(cloudRemotePending,cloudRevision+1);cloudDrainRemote();}};document.body.append(el);window.addEventListener('online',()=>{if(!cloudReady)initCloudSync();else if(cloudDirty){cloudRetryCount=0;clearTimeout(cloudSaveTimer);flushCloudSave();}else{cloudRemotePending=Math.max(cloudRemotePending,cloudRevision+1);cloudDrainRemote();}});window.addEventListener('beforeunload',e=>{if(cloudDirty||cloudSaveInFlight){e.preventDefault();e.returnValue='';}});if(cloudStatusValue)cloudStatus(cloudStatusValue,cloudStatusKind);else if(!cloudReady)cloudStatus('Firebase ulanishi tekshirilmoqda…');})();</script>
