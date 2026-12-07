@@ -16181,7 +16181,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
   else updateHeroStatus();
   window.addEventListener('online',updateHeroStatus);
   window.addEventListener('offline',updateHeroStatus);
-  setInterval(updateHeroStatus,30000);
+  setInterval(()=>{if(!document.hidden)updateHeroStatus();},30000);
 })();
 </script>
 <script id="automatic-week-type-controller">
@@ -16344,6 +16344,7 @@ function bulkNorm(v){return String(uzApostropheNorm(v||"")).trim().toLowerCase()
   /* Sana almashsa, qo‘lda tanlanmagan paytda avtomatik yangilanadi.
      Qo‘lda tanlash esa faqat joriy sessiya davomida saqlanadi. */
   setInterval(()=>{
+    if(document.hidden)return;
     if(!sessionManualType) syncAutomaticWeek(true);
     else updateButtons(sessionManualType,periodInfo());
   },60000);
@@ -22325,18 +22326,7 @@ document.addEventListener('click',function(event){
 @media(max-width:760px){#advancedModal .calendar-master-toolbar{align-items:stretch!important}#advancedModal .calendar-master-picker{width:100%;align-items:flex-end!important}#advancedModal .calendar-master-actions{justify-content:flex-start!important}#advancedModal #calendarTeacherSelect{width:100%}}
 </style>
 
-<style id="group-calendar-single-line-toolbar">
-/* Guruh kalendari: desktopda barcha boshqaruvlar bitta qatorda */
-#advancedModal .group-calendar-toolbar{display:flex!important;flex-wrap:nowrap!important;align-items:flex-end!important;justify-content:space-between!important;gap:10px!important;width:100%;overflow-x:auto;overflow-y:hidden}
-#advancedModal .group-calendar-left{display:flex!important;align-items:flex-end!important;flex-wrap:nowrap!important;flex:0 0 auto!important;gap:10px!important}
-#advancedModal .group-calendar-left > div{flex:0 0 auto;min-width:0}
-#advancedModal #groupCalendarSelect{width:210px!important;min-width:180px!important;max-width:210px!important}
-#advancedModal .group-calendar-left .calendar-week-filter{display:flex!important;flex-wrap:nowrap!important;gap:5px!important}
-#advancedModal .group-calendar-left .calendar-week-btn{padding:7px 10px!important;white-space:nowrap}
-#advancedModal .group-calendar-actions{display:flex!important;flex:0 0 auto!important;flex-wrap:nowrap!important;align-items:center!important;gap:5px!important;align-self:flex-end!important;margin:0!important}
-#advancedModal .group-calendar-actions > button{white-space:nowrap;min-height:36px;padding:7px 9px}
-@media(max-width:760px){#advancedModal .group-calendar-toolbar{flex-wrap:wrap!important;overflow-x:visible;overflow-y:visible}#advancedModal .group-calendar-left{flex-wrap:wrap!important}#advancedModal .group-calendar-actions{flex-wrap:wrap!important}#advancedModal #groupCalendarSelect{max-width:100%!important}}
-</style>
+
 <style>
 #itAnalyzer{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;background:#f3f6f9}
 #itAnalyzer[open]{display:grid;grid-template-rows:60px minmax(0,1fr)}
@@ -27486,6 +27476,7 @@ function formatMathText(value){
   }
  };
  function retry(){
+  if(navigator.onLine===false)return;
   try{
    const keys=Object.keys(localStorage).filter(key=>key.startsWith(prefix));
    for(const key of keys){
@@ -28172,15 +28163,7 @@ body #adminPanel .tab-section{
   const popup=window.open('','_blank');
   if(!popup){status('Chop etish oynasi bloklandi. Brauzerda shu sayt uchun yangi oynaga ruxsat bering.',true);return;}
   printWindow=popup;printing=true;updateButtons();const token=generation;
-  popup.document.open();popup.document.write('<!doctype html><html><head><meta charset="utf-8"><title>PDF kitobcha — chop etish</title><style>@page{size:A4 landscape;margin:0}*{box-sizing:border-box}body{margin:0;background:#edf2f6;font:14px Arial,sans-serif}.sheet{display:block;width:297mm;height:210mm;margin:10px auto;break-after:page;page-break-after:always;background:white}.sheet:last-child{break-after:auto;page-break-after:auto}.sheet img{display:block;width:100%;height:100%}.print-tools{padding:12px;position:sticky;top:0;background:white;border-bottom:1px solid #ccc}button{padding:8px 14px}@media print{body{background:white}.sheet{margin:0}.print-tools{display:none}}</style></head><body><div class="print-tools"><p id="progress">Kitobcha tayyorlanmoqda…</p><button id="print" disabled>Chop etish</button><button id="close">Yopish</button></div><main id="sheets"></main><style id="ux-cell-color-route-fix">
-#uxModal .ux-sheet tbody tr td.ux-fill{background:#e9f6ee!important;color:#216342!important}
-#uxModal .ux-sheet tbody tr td.ux-change{background:#fff4df!important;color:#82571c!important}
-#uxModal .ux-sheet tbody tr td.ux-block{background:#f9e9e9!important;color:#923b3b!important}
-#uxModal .ux-route-link{display:inline-flex;align-items:center;gap:7px;flex-wrap:wrap;border:0;background:transparent;color:#23698e;font:inherit;padding:0;cursor:pointer;text-align:left;text-decoration:underline;text-underline-offset:3px}
-#uxModal .ux-route-link:hover{color:#123f60}
-#uxModal .ux-route-link:focus-visible{outline:2px solid #4387ac;outline-offset:3px}
-</style>
-</body></html>');popup.document.close();
+  popup.document.open();popup.document.write('<!doctype html><html><head><meta charset="utf-8"><title>PDF kitobcha — chop etish</title><style>@page{size:A4 landscape;margin:0}*{box-sizing:border-box}body{margin:0;background:#edf2f6;font:14px Arial,sans-serif}.sheet{display:block;width:297mm;height:210mm;margin:10px auto;break-after:page;page-break-after:always;background:white}.sheet:last-child{break-after:auto;page-break-after:auto}.sheet img{display:block;width:100%;height:100%}.print-tools{padding:12px;position:sticky;top:0;background:white;border-bottom:1px solid #ccc}button{padding:8px 14px}@media print{body{background:white}.sheet{margin:0}.print-tools{display:none}}</style></head><body><div class="print-tools"><p id="progress">Kitobcha tayyorlanmoqda…</p><button id="print" disabled>Chop etish</button><button id="close">Yopish</button></div><main id="sheets"></main></body></html>');popup.document.close();
   popup.document.getElementById('close').onclick=()=>popup.close();
   popup.document.getElementById('print').onclick=()=>popup.print();
   popup.addEventListener('afterprint',()=>{popup.document.getElementById('sheets')?.replaceChildren();releasePrint();popup.close();},{once:true});
